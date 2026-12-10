@@ -1,0 +1,19 @@
+diff --git a/aiter/ops/triton/attention/unified_attention.py b/aiter/ops/triton/attention/unified_attention.py
+index b6b62ba20..1fa5af733 100644
+--- a/aiter/ops/triton/attention/unified_attention.py
++++ b/aiter/ops/triton/attention/unified_attention.py
+@@ -182,6 +182,14 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
+     if backend == "gluon" and _gfx950_gluon_supported(params):
+         return not _gfx950_split_grid(params)
+ 
++    # Sliding-window decode takes the 3D (split-K) kernel as well. The 2D
++    # kernel keeps the whole KV loop inside one program per query tile, so a
++    # 2048-token window decode is several times slower than the split-K 3D
++    # kernel on gfx950 even though it reads less KV. Both kernels apply the
++    # same window mask, so the result is unchanged.
++    if params.all_decode and params.sliding_window > 0:
++        return False
++
+     if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
+         return True
+ 

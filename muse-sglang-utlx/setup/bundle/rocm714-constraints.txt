@@ -1,0 +1,2 @@
+torch==2.15.0+rocm7.14
+triton-rocm==3.9.0

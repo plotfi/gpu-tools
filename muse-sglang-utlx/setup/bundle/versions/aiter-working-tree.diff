@@ -1,0 +1,49 @@
+diff --git a/3rdparty/composable_kernel b/3rdparty/composable_kernel
+--- a/3rdparty/composable_kernel
++++ b/3rdparty/composable_kernel
+@@ -1 +1 @@
+-Subproject commit af9e1d1f1ae347c22feeb08fd2d42645075e0c5d
++Subproject commit af9e1d1f1ae347c22feeb08fd2d42645075e0c5d-dirty
+diff --git a/aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py b/aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py
+index a4082b120..ad9167fa1 100644
+--- a/aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py
++++ b/aiter/ops/flydsl/kernels/mqa_logits/pa_mqa_logits_fp4_prefill.py
+@@ -4,7 +4,7 @@
+ 
+ from __future__ import annotations
+ 
+-from functools import lru_cache
++from functools import cache
+ 
+ import flydsl.compiler as flyc
+ import flydsl.expr as fx
+@@ -606,7 +606,7 @@ def build_pa_mqa_logits_fp4_prefill_module(
+ # ============================================================================
+ 
+ 
+-@lru_cache(maxsize=32)
++@cache
+ def compile_pa_mqa_logits_fp4_prefill(
+     *,
+     block_k: int = 256,
+diff --git a/aiter/ops/triton/attention/unified_attention.py b/aiter/ops/triton/attention/unified_attention.py
+index 11631d677..8218bf7b1 100644
+--- a/aiter/ops/triton/attention/unified_attention.py
++++ b/aiter/ops/triton/attention/unified_attention.py
+@@ -323,6 +323,14 @@ def use_2d_kernel(
+     if IS_DEVICE_ARCH_GFX12:
+         return (sliding_window > 0) or (not all_decode)
+ 
++    # Sliding-window decode takes the 3D (split-K) kernel as well. The 2D
++    # kernel keeps the whole KV loop inside one program per query tile, so a
++    # 2048-token window decode is several times slower than the split-K 3D
++    # kernel on gfx950 even though it reads less KV. Both kernels apply the
++    # same window mask, so the result is unchanged.
++    if all_decode and sliding_window > 0:
++        return False
++
+     if head_size >= 512 and not get_arch().is_rdna and not all_decode:
+         return True
+ 
+untracked: aiter/ops/flydsl/muse_moe_finalize.py
+untracked: aiter/ops/flydsl/muse_moe_gemm.py
