@@ -1,0 +1,934 @@
+From 3f84f1c87860bbd0d873a5dad780b6e326b7128f Mon Sep 17 00:00:00 2001
+From: Puyan Lotfi <puyan@puyan.org>
+Date: Wed, 9 Dec 2026 18:23:50 -0800
+Subject: [PATCH 5/6] [Doc] [AMD] muse-spark: TLX performance notes for the
+ Muse Spark kernels
+
+kernels/tlx_ops/perf_notes records each measured difference between a TLX kernel
+used by Muse Spark on MI355X and the Triton, FlyDSL or aiter kernel it replaces:
+- split-K loop;
+- all-reduce;
+- verify and prefill attention.
+
+It also records which fbtriton TLX features the uTLX plugin needed to reach parity
+(utlx_from_fbtriton.md), a one-page summary of where TLX wins and loses
+(wins_and_losses.md), and the open items (TODO.md).
+---
+ .../kernels/tlx_ops/perf_notes/README.md      |  82 +++++++
+ .../sglang/kernels/tlx_ops/perf_notes/TODO.md | 111 +++++++++
+ .../tlx_ops/perf_notes/allreduce_vs_aiter.md  |  47 ++++
+ .../paged_attn_prefill_vs_flydsl.md           | 224 ++++++++++++++++++
+ .../perf_notes/paged_attn_verify_vs_flydsl.md |  77 ++++++
+ .../perf_notes/splitk_loop_vs_triton.md       |  81 +++++++
+ .../tlx_ops/perf_notes/utlx_from_fbtriton.md  | 180 ++++++++++++++
+ .../tlx_ops/perf_notes/wins_and_losses.md     |  47 ++++
+ 8 files changed, 849 insertions(+)
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/README.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/TODO.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/allreduce_vs_aiter.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/paged_attn_prefill_vs_flydsl.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/paged_attn_verify_vs_flydsl.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/splitk_loop_vs_triton.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/utlx_from_fbtriton.md
+ create mode 100644 python/sglang/kernels/tlx_ops/perf_notes/wins_and_losses.md
+
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/README.md b/python/sglang/kernels/tlx_ops/perf_notes/README.md
+new file mode 100644
+index 0000000000..b763ceba1f
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/README.md
+@@ -0,0 +1,82 @@
++# TLX performance notes (Muse Spark, MI355X / gfx950)
++
++This directory is SGLang's own (not vendored from fbtriton). It records each place where a TLX kernel used by Muse
++Spark was measured against the kernel it replaces or competes with: plain Triton, FlyDSL, or aiter HIP. Each note
++covers what the gap is, why it exists, and what closes it.
++
++The TLX here is **uTLX**, the triton-ext plugin (`triton-utlx-rocm`; post6 until 12/09, now the local `3.9.0.post7+attnparity` build) on stock triton-rocm 3.9, not a
++build of Meta's fbtriton fork. Several gaps come from uTLX features that are stubs. `utlx_from_fbtriton.md` lists
++what to port from fbtriton to close them.
++
++## Status (2026-12-09)
++
++Ratios are TLX time ÷ baseline time, so below 1.00 means TLX is faster.
++
++| TLX kernel | Baseline | Microbenchmark | In the server | Verdict | Note |
++|---|---|---|---|---|---|
++| Fused QKV split-K main loop (`tlx_splitk_partial`) | Triton loop (`triton_splitk_partial`) | 0.98-1.04 | 11.85 vs 11.8-11.9 us | **parity** | `splitk_loop_vs_triton.md` |
++| Fused router/pooler (joint) split-K main loop | Triton loop | 1.02-1.05 | 21.5 vs 20.2-20.3 us (1.06) | small gap, about 1 us | `splitk_loop_vs_triton.md` |
++| One-stage all-reduce, up to 128 KiB (`_one_stage_kernel`) | aiter `ar_ll_gfx9` / `cross_device_reduce_2stage` | 0.62 at 64 KiB, 0.91 at 128 KiB | kernel faster; step time unchanged | **ahead** (kernel) | `allreduce_vs_aiter.md` |
++| Full-layer verify (`muse_verify_tlx` on `tlx.ops` paged_attn decode) | FlyDSL `muse_verify_fly` | 0.80-1.20 | 39.4 vs 42.6 us per layer (0.92) | **ahead** in the server | `paged_attn_verify_vs_flydsl.md` |
++| Full-layer prefill (`muse_extend_tlx`, FP8 Q/K/P/V) | FlyDSL `muse_extend_fly` | **1.05-1.10** with uTLX `plotfi/utlx-attn-parity` (1.10-1.22 on uTLX post6; 1.25-1.46 before) | 4.95 vs ~4.5 ms per 16K chunk (~1.10; 12/09 profile) | **near parity** | `paged_attn_prefill_vs_flydsl.md` |
++| Prefill on vendored `tlx.ops` `paged_attention_prefill` (BF16 Q) | FlyDSL `muse_extend_fly` | about 4.5 | not run | not usable | `paged_attn_prefill_vs_flydsl.md` |
++
++## Server profile, 12/09 (`muse-prof/shahnameh_full_run_bad_new_12_8_2_flydsl_parity`)
++
++TLX attention (extend + verify), TLX all-reduce, TLX boundary norm and TLX router GEMM, on uTLX
++`3.9.0.post7+attnparity`. One 183,774-token request with 2,000 completion tokens; GPU time summed over 8 ranks.
++
++The run hit the collective stalls (`TODO.md` item 8): calls over 10 ms made up 139 s of the 274 s. The right-hand
++column removes them.
++
++| Category | Distinct kernels | Launches | GPU time | GPU time, stalls removed |
++|---|---|---|---|---|
++| TLX | 17 (10.5%) | 4,404,495 (65.9%) | 229.2 s (83.7%) | 97.2 s (74.5%) |
++| Triton | 43 (26.5%) | 1,424,631 (21.3%) | 10.1 s (3.7%) | 10.1 s (7.7%) |
++| Gluon | 1 (0.6%) | 4,416 (0.1%) | 0.9 s (0.3%) | 0.9 s (0.7%) |
++| **Triton family** | **61 (37.7%)** | **5,833,542 (87.3%)** | **240.2 s (87.8%)** | **108.2 s (83.0%)** |
++| aiter comm (HIP) | 4 (2.5%) | 30,504 (0.5%) | 14.3 s (5.2%) | 3.0 s (2.3%) |
++| RCCL | 1 (0.6%) | 23,400 (0.4%) | 9.8 s (3.6%) | 9.8 s (7.5%) |
++| CK | 3 (1.9%) | 22,816 (0.3%) | 3.9 s (1.4%) | 3.9 s (3.0%) |
++| ATen | 71 (43.8%) | 472,960 (7.1%) | 2.8 s (1.0%) | 2.8 s (2.1%) |
++| hipBLASLt | 15 (9.3%) | 48,000 (0.7%) | 1.5 s (0.5%) | 1.5 s (1.2%) |
++| HIP runtime copies | 3 (1.9%) | 184,280 (2.8%) | 0.9 s (0.3%) | 0.9 s (0.7%) |
++| FlyDSL | 1 (0.6%) | 28,880 (0.4%) | 0.1 s (0.0%) | 0.1 s (0.1%) |
++| sgl-kernel (HIP) | 2 (1.2%) | 29,360 (0.4%) | 0.1 s (0.0%) | 0.1 s (0.1%) |
++| aiter (HIP) | 1 (0.6%) | 11,648 (0.2%) | 0.1 s (0.0%) | 0.1 s (0.1%) |
++
++Classification:
++- **TLX** includes the Triton split-K kernels whose main loop is TLX (`_qkv_fused_kernel`, `_joint_fused_kernel`).
++- **Triton** includes the inventory's "triton?" kernels (checked by definition site) and three inductor kernels.
++- **FlyDSL** is aiter's `comm_fused_moe` `_reduce`.
++
++## Not compared here
++
++These TLX kernels also run in Muse Spark but were not A/B-tested against a Triton or FlyDSL version in this work:
++- the `tlx.ops` mm GEMM (`SGLANG_USE_TLX_GEMM`);
++- MoE;
++- the boundary norm;
++- the router GEMM.
++
++The one earlier spot check had the TLX norm at 4.9 us against Triton `_fused_norm_residual` at 8.9 us.
++
++## Answer to "is TLX at parity?"
++
++Mostly yes. Prefill attention is the exception.
++- The split-K loops are at parity (QKV) or within about 1 us (joint).
++- The all-reduce and verify kernels are already faster than what they replace.
++- Prefill was 1.25-1.46x FlyDSL. Update (2026-12-09, later): with the triton-ext branch `plotfi/utlx-attn-parity`
++  (wave-local `warp_any`, see `utlx_from_fbtriton.md`) the kernel runs a lazy rescale at 3 waves / SIMD and is
++  1.05-1.10x FlyDSL (installed in sglang-utlx39-venv on 12/09). On uTLX post6 it falls back to the CTA-wide vote at 2 waves: 1.10-1.22x.
++- Verify's graph-replay gap (1.03-1.21x at 2+ requests and 32K+) is unchanged: it is the vendored decode kernel's
++  design, not a uTLX stub.
++
++Open work is collected in `TODO.md`; a one-page summary of where TLX wins and loses is `wins_and_losses.md`.
++
++## Shared tooling notes
++
++- **rocprofv3 crashes once libtriton loads** (`llvm::SmallPtrSetImpl::makeIterator`). For hardware counters:
++  - load FlyDSL kernels without importing triton (stub the `aiter` packages and import the module by path);
++  - launch cached TLX HSACOs through `hipModuleLaunchKernel`.
++- **Import order:** import FlyDSL modules before uTLX. Otherwise FlyDSL's MLIR GPU-launch translation asserts (`SelectObjectAttr.cpp`).
++- **Timing method:** CUDA-graph replay, with L2 flushed or cold weights where noted.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/TODO.md b/python/sglang/kernels/tlx_ops/perf_notes/TODO.md
+new file mode 100644
+index 0000000000..05c709b123
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/TODO.md
+@@ -0,0 +1,111 @@
++# Open items: TLX for Muse Spark on MI355X (as of 2026-12-09)
++
++Ordered by expected payoff within each section. Evidence for each item is in the note named in brackets.
++
++## Not committed or pushed yet
++
++- **sglang worktree (`plotfi/muse-fused-splitk-tlx`), uncommitted:**
++  - `kernels/ops/attention/muse_extend_tlx.py`: lazy rescale, longest-first grid, `l_fresh`, AGPRs off, 3 waves.
++  - `muse_verify_tlx.py`.
++  - The vendored `tlx_ops/kernels/paged_attn/`.
++  - `tlx_ops/README.md` and `perf_notes/`.
++  - The `environ.py` flags and the `aiter_backend.py` wiring, including the new "Muse extend TLX" log line.
++  - Never commit the shadow-debug files or `python/pyproject.toml` (see the handoff README).
++- **triton-ext `plotfi/utlx-attn-parity`:** commit c534852 is local only.
++  - Open a PR against triton-lang/triton-ext.
++  - Publish a real `triton-utlx-rocm` post release; the venv runs the local `3.9.0.post7+attnparity` wheel.
++- **PR #55498:** the description does not mention the attention work yet.
++
++## Attention
++
++1. **Prefill, the remaining 1.05-1.10x gap** [`paged_attn_prefill_vs_flydsl.md`]:
++   - 36 VGPRs spill at 3 waves / SIMD. They are outside the hot loop, but they still cost scratch traffic.
++   - LDS bank conflicts: 4x FlyDSL's cycles before this work; not re-measured since.
++   - Page ids are gathered per lane (4 loads per tile, plus 64-bit address math). The fix is one scalar load per page
++     with `tlx.assume_uniform`, and one direct-to-LDS copy per page, as FlyDSL does.
++   - Re-collect the hardware counters for the new kernel (`prof_direct.py` flow).
++2. **Prefill, server vs benchmark.** The kernel change bought 12% in the server but 15-17% in the benchmark at the
++   same prefixes. Contiguous vs random pages is ruled out.
++   - Likely cause: the lazy rescale fires more often on real Q/K (recency bias) than on Gaussian test data.
++   - To test: count rescales on captured real activations.
++3. **Sliding-window layers are still off TLX.** Gluon `_muse_extend_kernel` (0.3% of GPU time), plus Triton
++   `_swa_verify_partials` and `_reduce_norm_gate` (1.2%).
++   - `muse_extend_tlx` supports windows (tested), but `aiter_backend.py` routes only full layers to it.
++   - Evaluate it on sliding layers.
++4. **Verify, fused norm-gate.** Pass `out_gate` to the TLX decode phase 2. That drops the separate
++   `_rms_norm_gate_fwd` launch (6.2 us per call, ~12K calls per rank per request).
++   [`paged_attn_verify_vs_flydsl.md`]
++5. **Verify, grid size.** Use non-power-of-two splits sized to a multiple of the CU count, as FlyDSL's `work_splits`
++   does. 512 programs quantize badly at 4 x 131K.
++6. **Verify, a Muse-specific TLX kernel** to close the 1.03-1.21x graph-replay gap at 2+ requests and 32K+:
++   - one wave per KV head, transposed form;
++   - lazy rescale on the wave-local `tlx.warp_any`;
++   - no cross-warp barriers in the loop.
++7. **Test criterion.** `tlx_ports/attention/test_extend_tlx.py` compares the window case against Gluon at 1e-3. That
++   case has never met it, because the matrix-core row sum differs from Gluon's VALU sum by ~1e-2, while TLX is the more
++   accurate of the two. Compare against the fp32 reference instead.
++   - The first case's fp32 reference needs 16 GB, so it OOMs while a server holds the GPUs.
++
++## Collectives (8.8% of GPU time in the 12/09 profile) [`allreduce_vs_aiter.md`]
++
++8. **Collective stalls.** About 70 calls per rank of 10 ms-2.2 s took 139 s of the 274 s summed GPU time.
++   - They hit the TLX all-reduce, aiter's all-gather, and once each `_moe_gemm_kernel` (1.1 s) and
++     `_qkv_fused_kernel` (0.2 s). So the cause is system or driver level, not the collective protocol.
++   - Leads: dynolog's RDC sampling, the amdgpu "queue evicted" messages (handoff README 6b).
++   - Also: the trace analyzer should count `_one_stage_kernel` as a collective.
++9. **TLX all-gather** to replace aiter `allgather_vec` (bf16: 820 prefill + 730 decode calls per rank; f32: ~2.2K
++   small calls). It is the vendored one-stage all-reduce with the sum replaced by a copy, using the same IPC buffers
++   and signals.
++10. **Replace the NCCL prefill all-gathers** (`reg_all_gather_into_tensor`: ~2.9K calls and 1.2 s per rank per 184K
++    request, about a quarter of the prefill window). These are MB-sized, so they need large IPC staging buffers or
++    aiter-style registered inputs.
++11. **Vendor fbtriton's newer `collectives/`:**
++    - `fused/all_reduce_norm_residual_norm`: the decode all-reduce plus the norm that follows it. That norm is ~98K
++      `_tlx_kernel` launches per rank today.
++    - `fused/mm_all_reduce_norm_residual_norm` and `fused/moe_finalize_sharded`.
++    - The newer `collectives/all_reduce`, with timeouts and error reporting.
++12. **All-reduce above 128 KiB:** a zero-copy two-stage kernel needs graph-buffer registration (a device pointer table
++    filled after capture).
++
++## Split-K
++
++13. **Joint kernel:** still ~1 us (2-6%) behind the Triton loop; cause unknown. [`splitk_loop_vs_triton.md`]
++14. **Decision:** keep `SGLANG_USE_TLX_SPLITK_LOOP` on by default, then take PR #55498 out of draft.
++
++## Kernels outside the Triton family (12/09 profile, with stalls removed)
++
++15. **RCCL, 7.5%:** item 10.
++16. **CK, 3.0%:** `kernel_gemm_xdl_cshuffle_v3_multi_d`, reached through aiter's mxscale preshuffle GEMM (MXFP4).
++    Candidate: fbtriton `tlx.ops` `mm_mxfp`, once uTLX has `tlx.dot_scaled` (item 22).
++17. **aiter comm, 2.3%:** item 9.
++18. **ATen, 2.1%:** top-k (`mbtopk`), copies, layer norm, mostly on the DFlash draft path.
++19. **hipBLASLt, 1.2%:** linears not routed to the TLX GEMM, from the draft model and prefill.
++20. **FlyDSL, 0.1%:** `_reduce` in aiter `comm_fused_moe`.
++21. **Not yet A/B'd against a Triton or FlyDSL version:** the TLX mm GEMM, MoE, boundary norm and router GEMM.
++
++## uTLX (triton-ext)
++
++22. **Functional gaps** that block more `tlx.ops` kernels:
++    - `tlx.dot_scaled`;
++    - `amd_packed_dot2`;
++    - `local_slice` with runtime offsets;
++    - the `amd_mfma_layout(tiles_per_warp=)` keyword;
++    - fbtriton's `JITFunction.c_cache` fast-launch cache.
++23. **Register control:** `amd_register_resident` / `amd_register_class_anchor`, `amd_scheduled_mfma` /
++    `amd_mfma_commit`, and `rematerialized_range` are still stubs. [`utlx_from_fbtriton.md` items 3-4]
++24. **`warp_predicate`** is built as an `scf.if` in Python. fbtriton's `ttg.warp_predicate` is a real op with an
++    EXEC-mask lowering, which also covers per-lane bodies without selects.
++25. **Wave-vote hint:** an `llvm.expect`-style option on `tlx.warp_any`, so a rare branch is placed out of line
++    (FlyDSL does this for its rescale).
++26. **Swizzle:** a swizzled direct-to-LDS copy that applies the swizzle as uniform per-page address math rather than
++    per-lane permutes. That would make FlyDSL's conflict-free K/V layout expressible.
++
++## Measurement hygiene
++
++27. **Clean profile:** get one without stalls (a second request on the same server) for an overall comparison against
++    the 12/04 Triton baseline.
++28. **Analyzer labels:**
++    - Triton kernels with a TLX main loop (`_qkv_fused_kernel`, `_joint_fused_kernel`) are labelled "triton" or
++      "triton?".
++    - `_muse_extend_tlx_kernel` is labelled "triton", and Gluon `_muse_extend_kernel` is labelled "triton".
++    - Trace kernel names are mangled (`_ZN5aiter13allgather_vec...`), unlike the inventory CSV's.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/allreduce_vs_aiter.md b/python/sglang/kernels/tlx_ops/perf_notes/allreduce_vs_aiter.md
+new file mode 100644
+index 0000000000..c1b9c8b86e
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/allreduce_vs_aiter.md
+@@ -0,0 +1,47 @@
++# All-reduce: TLX one-stage vs aiter custom all-reduce
++
++**TLX kernel.** `kernels/allreduce/gfx950.py` `_one_stage_kernel`, vendored from fbtriton `tlx.ops` at `cd4203881`.
++The wrapper is `srt/distributed/device_communicators/tlx_all_reduce.py`, method `"tlx"` in `parallel_state.py`.
++
++**Flags.** `SGLANG_USE_TLX_ALLREDUCE` (default off) enables it, and `SGLANG_TLX_ALLREDUCE_MAX_BYTES` (default
++128 KiB) sets the size limit.
++
++**Baseline.** aiter HIP kernels:
++- `ar_ll_gfx9` handles 64 KiB MoE outputs.
++- `cross_device_reduce_2stage` handles 128 KiB o_proj outputs.
++
++aiter's TP8 dispatch picks LL up to 64 KiB, one-stage below 80 KiB, and two-stage above that.
++
++## Kernel time (TP8, graph replay, us per call on the slowest rank)
++
++| Size | aiter | TLX one-stage | TLX two-stage |
++|---|---|---|---|
++| 64 KiB | 8.2 | **5.1** | - |
++| 128 KiB | 7.05 | **6.45** | 5.3 on registered input; 7.5 with copy-in |
++| 192 KiB and above | wins | loses | - |
++
++The one-stage kernel reads only its own rank's input. So it runs on the caller's tensor with no copy and no
++graph-buffer registration, which is why it beats aiter at these sizes.
++
++## In the server
++
++- Both all-reduce sites ran on `_one_stage_kernel`.
++- Per-call kernel time on TP0:
++  - TLX: p10/p25/p50 of 6.4/7.4/8.9 us.
++  - aiter `ar_ll`: 8.0/20.2/48.0 us.
++  - aiter `2stage`: 7.6/8.1/9.0 us.
++- Step time did not change. Time per all-reduce call is dominated by rank skew, the wait for the slowest rank (about
++  165 us per call either way).
++
++## What closes the rest
++
++Nothing is behind at the sizes it handles. Above 128 KiB, a zero-copy TLX two-stage would need aiter-style
++graph-buffer registration: a device pointer table filled after capture. A two-stage that copies its input into
++staging inside the kernel costs as much as a separate copy-in (7.8 us at 128 KiB), so it was rejected. Prefill has
++no TLX all-gather or reduce-scatter.
++
++Nothing from fbtriton is needed.
++
++## Reproduce
++
++`test/manual/kernels/bench_tlx_allreduce.py` (TP8).
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_prefill_vs_flydsl.md b/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_prefill_vs_flydsl.md
+new file mode 100644
+index 0000000000..45270ed339
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_prefill_vs_flydsl.md
+@@ -0,0 +1,224 @@
++# Full-layer prefill (extend) attention: TLX vs FlyDSL
++
++**TLX kernel.** `kernels/ops/attention/muse_extend_tlx.py`, a TLX port of `muse_extend_gluon.py`.
++- FP8 Q x K and FP8 P x V on the 32x32x64 f8f6f4 MFMA, via `tl.dot_scaled` on pinned `amd_mfma_layout` operands.
++- The row sum is taken on the matrix core (ones @ P), as FlyDSL does.
++- Flag: `SGLANG_ROCM_MUSE_EXTEND_TLX` (default off), full layers only.
++
++**Baseline.** FlyDSL `muse_extend_fly` (`kernels/ops/attention/muse_extend_flydsl.py`).
++
++**Muse shape.** One request, a 16384-token chunk after a cached prefix of 0-168K, 2 KV heads, GQA 8, D64, page 16.
++
++## Update (2026-12-09, later): 1.05-1.10x FlyDSL
++
++triton-ext branch `plotfi/utlx-attn-parity` (commit c534852) adds a wave-local `tlx.warp_any`. `muse_extend_tlx.py`
++now uses it, plus the cheap fixes below.
++
++| Prefix | FlyDSL | TLX now | Ratio |
++|---|---|---|---|
++| 0 | 461 us | 486 us | 1.05 |
++| 16K | 1227 us | 1351 us | 1.10 |
++| 64K | 4050 us | 4472 us | 1.10 |
++| 128K | 7614 us | 8335 us | 1.09 |
++| 168K | 9610 us | 10464 us | 1.09 |
++
++Accuracy is unchanged (rel-L2 equal to FlyDSL's).
++
++What each step bought, measured on the A/B harness (TLX / FlyDSL):
++
++| Configuration | Ratio |
++|---|---|
++| Kernel before this work | 1.31-1.42 |
++| + longest-first grid | 1.30-1.32 |
++| + lazy rescale on the wave-local `warp_any` (vote on the tile max; the 64-compare form spills) | 1.25-1.27 |
++| + `llvm_fn_attrs` `amdgpu-agpr-alloc=0,0` (removes about 100 `v_accvgpr` moves per tile) | 1.10-1.16 |
++| + `l_fresh` row sum + 3 waves / SIMD (36 VGPRs spill, still faster) | 1.06-1.15 |
++
++Without the wave-local vote (uTLX post6), turning AGPRs off and running 3 waves spills badly. There the kernel
++keeps the eager rescale at 2 waves: 1.14-1.29x.
++
++Tried, with no gain:
++- `amd_sched_barrier` fences around the exps and before the V reads (now real, not no-ops): the register count is
++  unchanged.
++- Swizzled K/V LDS layouts, now kept by triton-ext #199: 16/2/4 is neutral; 16/1/4 and 16/1/8 are 3-4% slower.
++
++**What is left.**
++- The 36 spilled VGPRs at 3 waves.
++- LDS bank conflicts.
++- Per-lane page-id gathers.
++
++FlyDSL's own time varies by about 5% between runs at 64K, which is about the size of the remaining gap at some
++prefixes.
++
++## Why the server prefill got 12% faster (12/08 vs 12/09 profiles)
++
++**What changed between the two runs.** Same 183,774-token request, same TP8 server flags.
++- 12/08: the old `muse_extend_tlx.py` on uTLX post6.
++- 12/09: the new kernel on uTLX `3.9.0.post7+attnparity`.
++
++**Server result.**
++- `_muse_extend_tlx_kernel`: 5601 -> 4948 us per call on rank 0, -11.7%; 1075 -> 950 ms per request.
++- By chunk (16 full layers each): 0.81x on chunk 0 (prefix 0), 0.87-0.89x on every chunk from 16K to 176K, and
++  0.94x on the final 3.5K-token chunk.
++
++**Attribution.** `utlx-attn-parity/ext_var.py` + `ab2.py`, one GPU, 16K chunk, adding each change in turn:
++
++| Step | Prefix 0 | 80K | 160K | Registers |
++|---|---|---|---|---|
++| Old kernel | 670 | 6515 | 12232 | 128 V + 109 A, 2 waves |
++| + longest-first grid | 604 (-10%) | 6319 (-3%) | 12107 (-1%) | same |
++| + lazy rescale (wave-local `warp_any`) | 597 (-1%) | 6056 (-4%) | 11786 (-3%) | 128 V + 120 A |
++| + `l_fresh` row sum | 532 (-11%) | 5593 (-8%) | 10601 (-10%) | 128 V + 110 A, SGPR spills gone |
++| + AGPRs off | 516 (-3%) | 5476 (-2%) | 10377 (-2%) | 226 V + 0 A |
++| + 3 waves / SIMD (shipped) | 495 (-4%) | 5417 (-1%) | 10237 (-1%) | 168 V, 36 spilled |
++
++Taking one change out of the shipped kernel instead:
++- **Grid order:** costs +15% at prefix 0 and nothing at 80K-160K.
++- **`l_fresh`:** costs +8-11% everywhere.
++
++**Why: the hot loop, per 128-key tile** (interior, unmasked loop of the dumped ISA):
++
++| Step | Instructions | VALU | `v_accvgpr` moves | `v_pk_*` |
++|---|---|---|---|---|
++| Old kernel | 414 | 332 | 46 | 54 |
++| + lazy rescale | 401 | 314 | **103** | 28 |
++| + `l_fresh` | **321** | 236 | 21 | 28 |
++| + AGPRs off | 293 | 208 | 0 | 32 |
++| + 3 waves | 295 | 209 | 0 | 32 |
++
++- **Lazy rescale alone saves little.** It takes the 24 rescale multiplies (`acc` and the 16-register `l`
++  accumulator) off the common path. But the two accumulators now merge across a branch while living in AGPRs, and
++  the AGPR copies more than double.
++- **`l_fresh` is what makes it pay.** The ones-MFMA lands in a fresh zero accumulator each tile and only one value
++  per column is carried. The 16-register carried accumulator and most of the copies disappear: -80 instructions per
++  tile. Before the lazy rescale, `l_fresh` was worth only 1-2%; the two need each other.
++- **AGPRs off** removes the remaining 21 copies.
++- **3 waves / SIMD** leaves the hot loop the same; its spills sit outside the loop, and the extra wave hides
++  latency.
++- **The longest-first grid** changes no instructions. It moves the long causal blocks out of the tail of the
++  launch, which matters only when the chunk is a large share of the context.
++
++**What the plugin contributes.** The old kernel runs the same on post6 and on the new build (668 vs 670 us at prefix
++0, 12,219 vs 12,232 us at 160K), so the newer triton-ext base commits (#198, #199) change nothing here. The new
++plugin's part is the wave-local vote, plus being able to afford 3 waves.
++
++**On post6,** the same source falls back to the CTA-wide vote at 2 waves: 1.10-1.22x FlyDSL. Lazy rescale with the
++CTA-wide vote beats the eager rescale there too (5920 vs 6090 us at 80K, 11,256 vs 11,897 us at 160K), so the kernel
++always uses lazy rescale now.
++
++**Open question.** The benchmark gain at 80K-160K is 15-17%, the server's 12%. A contiguous block table is ruled
++out: random and contiguous pages give the same times. See `TODO.md` item 2.
++
++## Measurements before this work
++
++- **Accuracy:** TLX agrees with FlyDSL to about 2e-5 rel-L2.
++- **Microbenchmark:** TLX/FlyDSL is 1.25-1.46x per chunk (graph replay). The 2026-12-09 rerun:
++  - prefix 0: 657 vs 456 us (1.44x);
++  - prefix 64K: 5210 vs 3581 us (1.46x).
++- **Server:** 5.6 vs 4.5 ms per chunk, about +1.7 s of GPU time per 184K-token request.
++
++The vendored `tlx.ops` `paged_attention_prefill` (`kernels/paged_attn/gfx950_prefill.py`) is not a candidate:
++- It takes BF16 Q only, so the FP8 query must be dequantized and both products run at the BF16 MFMA rate.
++- It is about 4.5x FlyDSL at every prefix: 2083 vs 455 us at prefix 0, 43.5 vs 9.5 ms at 168K.
++- It is more accurate (rel-L2 2e-3 vs 2.4e-2 against fp32), but too slow.
++
++## Hardware counters (prefix 64K + 16K chunk)
++
++| Counter | FlyDSL | TLX | TLX / FlyDSL |
++|---|---|---|---|
++| busy cycles | 2.21e8 | 2.86e8 | 1.30 |
++| VALU instructions | 8.69e8 | 1.28e9 | **1.47** |
++| VALU active cycles | 1.37e9 | 1.74e9 | 1.27 |
++| transcendental (exp) | 3.03e8 | 3.07e8 | 1.01 |
++| MFMA instructions / busy | 4.72e7 / 3.02e9 | same | 1.00 |
++| LDS bank-conflict cycles | 1.51e8 | 6.05e8 | **4.00** |
++| LDS active / LDS wait | 4.5e8 / 3.7e7 | 9.1e8 / 1.46e8 | 2.0 / 3.9 |
++| VMEM instructions | 2.85e7 | 3.91e7 | 1.37 |
++| SALU instructions | 1.87e8 | 1.06e8 | 0.57 |
++
++## Interior loop, per 128-key tile per wave
++
++| | FlyDSL | TLX |
++|---|---|---|
++| Instructions | about 265 | about 342 |
++| VALU-type | about 168 | about 258 |
++| Rescale (`v_pk_mul` on acc + l, alpha exp) | 0 (out of line, rare) | 24 + 1 |
++| `v_accvgpr` copies | 0 | about 35 |
++| Page-id loads | 2 (wave-uniform) | 4 (per lane), plus 64-bit address math and masks |
++| Registers | 156 VGPR | 128 VGPR + 110 AGPR = 238, 10 SGPR spills |
++| Waves per SIMD | 3 | 2 |
++
++Both kernels do the same matrix-core work. TLX loses on VALU count, LDS bank conflicts and occupancy.
++
++## Causes, ranked, with measurements
++
++1. **Grid order.** FlyDSL launches the longest causal blocks first; TLX launches the shortest first, so the long blocks
++   form the tail.
++   - Reversing the q-block index is 10-14% faster at prefix 0-16K and neutral at long prefixes.
++   - **Free; not yet applied to `muse_extend_tlx.py`.**
++2. **Rescale on every tile.**
++   - FlyDSL rescales only when a score exceeds the running max. A ballot makes the branch wave-uniform, and
++     `llvm.expect` moves the rescale block out of line.
++   - uTLX can only express a program-wide `if`, which needs a cross-warp reduction plus a barrier. That measured 4-18%
++     slower than always rescaling.
++   - Ceiling: freezing the max (timing only, wrong numerics) gains 8-9%.
++   - **Needs fbtriton** `warp_predicate(wave_uniform=True)` / `warp_any`.
++3. **Register pressure: 238 vs 156 registers, so 2 vs 3 waves.**
++   - Where the extra registers go:
++     - LLVM hoists every K/V LDS read early, while FlyDSL fences its phases with `sched_barrier`;
++     - the carried 16-register `l` accumulator;
++     - Q^T duplicated across AGPRs;
++     - per-lane page and pointer vectors;
++     - index vectors spilled to AGPRs.
++   - `amdgpu-agpr-alloc=0` gains 0-3%. `mfma_vgpr_form` changes nothing.
++   - `waves_per_eu=3` spills 221 registers and runs 3.3x slower.
++   - Taking the row sum from a fresh MFMA (`l_fresh`) is worth 1-2%.
++   - **Needs fbtriton** register-class placement, `rematerialized_range` and scheduling barriers.
++4. **LDS bank conflicts: 4x the cycles.**
++   - TLX's K/V tiles are unswizzled. uTLX's `local_alloc` silently ignores a `swizzled_shared_layout_encoding`.
++   - FlyDSL XOR-swizzles 16-byte chunks by row (chunk bit 0 ^= r1, bit 1 ^= r2 ^ r3), so both its `ds_read_b128` K reads
++     and its `ds_read_b64_tr_b8` V reads are conflict-free.
++   - Tried:
++     - **Exact FlyDSL swizzle** as a `shared_linear` layout: the layout builds, but the direct-to-LDS copy then needs a
++       per-lane XOR'd pointer layout, which upstream rejects ("register, lane, and block bases must move in at most
++       one dimension").
++     - **Padded layouts:** [1024:+16] is neutral; [256:+16] drops to dword copies and is 15-20% slower.
++     - **Passing standard swizzled layouts through** (uTLX `local_alloc` patched to pin them, 2026-12-09): vec 16,
++       perPhase 1-2, maxPhase 4 compile and stay correct. The copies stay `buffer_load ... lds`, but with 5x the
++       address permutes (20 vs 4). The result is 5-10% slower (prefix 0: 694-703 vs 657 us; 64K: 5559-5717 vs
++       5210 us). Bank-conflict counters for these variants were not collected.
++   - Getting FlyDSL's result needs the swizzle applied as uniform per-page address math, not as per-lane permutes.
++5. **Scheduling.**
++   - FlyDSL builds each phase explicitly:
++     - `sched_barrier` fences, with all 32 `pk_fma` exponent arguments formed before the exps;
++     - explicit `vmcnt`, plus a bare `s_barrier` instead of a fence;
++     - per-LDS-stage alias scopes;
++     - a 2x unroll with static stage offsets.
++   - uTLX's `amd_sched_barrier` and `amd_iglp_opt` emit nothing. Not separately quantified.
++6. **Minor: page addressing.**
++   - TLX gathers page ids per lane (VMEM 1.37x), with 64-bit address multiplies and masks: about 20 VALU per tile.
++   - FlyDSL uses scalar per-page buffer descriptors, which is where its extra SALU comes from.
++   - Needs `assume_uniform` (`v_readfirstlane`) to keep page ids in SGPRs.
++
++## What closes it
++
++| Step | Where | Expected |
++|---|---|---|
++| Longest-first grid + `l_fresh` | `muse_extend_tlx.py`, works in uTLX today | 1.30-1.45x down to 1.26-1.32x (measured) |
++| Wave-uniform lazy rescale | port `warp_predicate` / `warp_vote` to uTLX | up to 8-9% |
++| Sched barriers, register-class hints, `rematerialized_range` | port to uTLX | the 2-vs-3-wave and VALU gap; unmeasured |
++| Uniform page-id loads | port `assume_uniform` | a few % |
++| LDS swizzle without per-lane permutes | backend change (fbtriton support unverified) | most of the 4x conflict cycles |
++
++None of the ablations changed which configuration is best: knob sweeps over tile 64/128/256, waves_per_eu 1-3 and
++4/8 warps all came back to tile 128, waves_per_eu 2, 4 warps.
++
++## Reproduce
++
++Out-of-tree scripts:
++- `bench_extend.py`: timing.
++- `var_tlx.py` + `ab.py` (+ `ab_swz.py` for the swizzle patch): ablations.
++- `prof_direct.py` + `fly_noimport.py`: counters.
++- `isa_loops.py`: per-loop instruction mix.
++
++Server A/B: `SGLANG_ROCM_MUSE_EXTEND_TLX=0|1`.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_verify_vs_flydsl.md b/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_verify_vs_flydsl.md
+new file mode 100644
+index 0000000000..456e1de6b1
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/paged_attn_verify_vs_flydsl.md
+@@ -0,0 +1,77 @@
++# Full-layer verify attention: TLX vs FlyDSL
++
++**TLX path.**
++- Wrapper: `kernels/ops/attention/muse_verify_tlx.py`, on the vendored `kernels/paged_attn/gfx950_decode.py`
++  (`tlx.ops.paged_attention_decode`).
++- Flag: `SGLANG_ROCM_MUSE_VERIFY_TLX` (default off). Kernel name `full_tlx` in `srt/layers/attention/aiter_backend.py`.
++
++**Baseline.** FlyDSL `muse_verify_fly` (`kernels/ops/attention/muse_verify_flydsl.py`), followed by its merged
++reduce + RMSNorm x sigmoid gate kernel.
++
++**Muse shape.** 8 verify tokens, GQA 8, D64, FP8 e4m3 KV with per-tensor scales, page 16, 2 KV heads per GPU at TP8,
++contexts from 2K to 190K.
++
++## Plan selection
++
++The upstream auto plan for query length 8 takes the LDS path, which is 1.2-2.5x slower than FlyDSL. The wrapper forces:
++- the direct-KV plan;
++- block_n 256 and 4 warps;
++- splits sized to about 512 programs, swept at 1x190K, 4x131K and 8x32K.
++
++## Measurements
++
++Per kernel, L2 flushed before each call:
++
++| Requests x context | FlyDSL | TLX partition | TLX reduce |
++|---|---|---|---|
++| 1 x 190K | 39.4 us | **28.9 us** | 4.7-4.9 us |
++| 4 x 131K | **58.7 us** | 62.2 us | 4.7-4.9 us |
++| 8 x 32K | 33.4 us | 32.1 us | 4.7-4.9 us |
++| 8 x 131K | 111.3 us | **102.7 us** | 4.7-4.9 us |
++
++**Graph replay.** With L2 flushed once per 20-call graph, so later calls run warm, TLX/FlyDSL is 0.80-1.20x:
++- 1 request at any context: 0.80-1.02x.
++- 2-8 requests at 32K and above: 1.07-1.20x.
++
++**Accuracy.** Both are at the BF16 rounding of an fp32 reference, including mixed lengths from 8 to 190K.
++
++**Server, per full-layer verify call:**
++
++| | TLX | FlyDSL |
++|---|---|---|
++| Attention | 28.3 us | 37.8 us |
++| Reduce | 4.8 us | merged with norm-gate |
++| Separate `_rms_norm_gate_fwd` | 6.3 us | none |
++| Total | 39.4 us | 42.6 us |
++
++TLX is ahead in the server even while paying for the extra launch.
++
++## Where TLX loses, and why
++
++| | TLX direct-KV plan | FlyDSL |
++|---|---|---|
++| Softmax form | row-major, 256 keys split over 4 warps | transposed, one wave per KV head |
++| Per-tile sync | 20 `s_barrier` + 47 `s_waitcnt` per 256-key tile: cross-warp row max/sum and K^T / P layout conversions through LDS (`gfx950_decode.py` `_online_softmax_step`) | no barrier in the loop; in-lane reductions plus 2 permlane swaps |
++| Registers | 245 VGPR, 26 SGPR spills, 2 waves | 258 VGPR, 1 workgroup per CU (162 KB LDS) |
++| Rescale | every tile | lazy (threshold 2^8), skipped per wave |
++| K path | through layout conversions | HBM straight into MFMA operand registers, with NS register slots in flight |
++| Grid | power-of-two splits, about 512 programs | non-power-of-two `work_splits`, exactly one workgroup per CU |
++
++1. **The separate norm-gate launch (6.3 us in the server).** The only in-server loss.
++   - **Fix (SGLang side):** pass `out_gate` to the TLX decode phase 2, which fuses the RMSNorm x sigmoid gate the way
++     FlyDSL's reduce does.
++2. **Grid quantization at 4x131K.** 512 programs fit 256 CUs badly at that shape.
++   - **Fix (SGLang side):** size splits so programs come out to an exact multiple of the CU count, as FlyDSL's
++     `work_splits` does.
++3. **Cross-warp barriers per tile.** Inherent to the row-major plan.
++   - A one-wave-per-head transposed plan avoids them. That needs per-wave control flow.
++4. **Rescale on every tile.**
++   - FlyDSL's lazy rescale needs a wave-uniform branch. uTLX lacks it (`warp_predicate` is a select and `warp_any` is
++     CTA-wide). See `utlx_from_fbtriton.md` item 1.
++
++Verify hardware counters were not collected. This analysis comes from the ISA and timing.
++
++## Reproduce
++
++Out-of-tree scripts: `bench_verify.py` (graph replay) and `verify_prof.py` (per-kernel, torch profiler). Server A/B:
++`SGLANG_ROCM_MUSE_VERIFY_TLX=0|1`.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/splitk_loop_vs_triton.md b/python/sglang/kernels/tlx_ops/perf_notes/splitk_loop_vs_triton.md
+new file mode 100644
+index 0000000000..3818bf7517
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/splitk_loop_vs_triton.md
+@@ -0,0 +1,81 @@
++# Fused split-K main loop: TLX vs Triton
++
++**Kernels.** `_qkv_fused_kernel` (`kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py`) and
++`_joint_fused_kernel` (`kernels/ops/moe/joint_router_pooler_topk_fused.py`). Each fuses a split-K GEMM with its
++epilogue.
++
++**Main loop.** `SGLANG_USE_TLX_SPLITK_LOOP` (default on) selects between two loops that produce identical bits:
++- `tlx_splitk_partial`, in `kernels/ops/gemm/tlx_splitk.py`;
++- `triton_splitk_partial`, in `kernels/ops/gemm/splitk_tile.py`.
++
++The Triton loop is plain `tl.load` + `tl.dot`. The TLX loop is a hand-written pipeline: NB LDS buffers filled by
++direct-to-LDS `buffer_load_to_local`, async commit/wait groups, and `num_stages=1`.
++
++## Shape of the work
++
++Each program computes a 16 x 64 partial over a K slice of 1024.
++- That is 8-16 K tiles and 32 MFMAs (16x16x32 bf16) per warp in total.
++- So there are only 2-4 MFMAs per K tile per warp.
++- Any per-tile synchronization or bookkeeping is large relative to the math.
++
++## The gap (before 99d7b40290): 1.035-1.087x Triton
++
++The original loop came from the `tlx.ops` matmul kernel, where large tiles hide this overhead. Here it cost three
++things on every K tile.
++1. **Two workgroup barriers.**
++   - One read-after-write barrier, after the async wait.
++   - One write-after-read barrier, before refilling the buffer that was just read.
++   - The unrolled form still had 29 barriers for 32 MFMAs.
++2. **About 25 SALU per iteration** for `kt % NB` indices and refill offsets, because the loop stayed rolled.
++3. **No scheduling across iterations**, since barriers sat inside a rolled loop.
++
++Triton's AMD backend instead fully unrolled the 8-tile loop: 32 MFMAs in straight-line code, about 9 barriers,
++constant indices. Both loops use the same `buffer_load ... lds` copies and move the same bytes.
++
++## Fix (99d7b40290, in PR #55498)
++
++`tlx_splitk_partial` changed in three ways:
++1. **Full unroll** with `tl.static_range`.
++2. **Lagged refill.** Iteration `kt` refills the buffer of tile `kt - 1`. That buffer was read before the previous
++   barrier, so the write-after-read barrier goes away.
++3. **Exact wait depth:** `async_load_wait_group(min(NB - 2, KT - 2 - kt))`.
++
++The results stay bitwise equal: 84 tests in `test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py`.
++
++| Kernel (shipped config) | Before | After |
++|---|---|---|
++| QKV m=8 | 1.035 | **0.983** |
++| QKV m=16 | 1.037 | **0.997** |
++| QKV m=32 | 1.056 | 1.037 |
++| joint m=8 | 1.087 | 1.052 |
++| joint m=16 | 1.051 | 1.022 |
++
++Server, average per launch over 8 TP ranks:
++
++| Kernel | TLX | Triton |
++|---|---|---|
++| QKV | 11.85 us | 11.8-11.9 us |
++| joint | 21.5 us | 20.2-20.3 us |
++
++## Ruled out
++
++| Hypothesis | Evidence | Verdict |
++|---|---|---|
++| LDS bank conflicts | TLX had 296k-590k conflicts per dispatch, Triton about 0. The cause is reusing the `tlx.ops` mm swizzle bases (`_wg_swizzled_offset_bases`), which are not conflict-free for 16-row tiles. Fixing the A tile cut LDS-active cycles to Triton's level. | No wall-time change. The loop is HBM-bound. |
++| Fixing the B tile's layout as well | The weight loads became uncoalesced | 18-37% slower |
++| Memory traffic | DRAM, L2 and atomic counters identical | Not the cause |
++| Tile size | BK 128/256 for joint: 1.11-1.22x | Not the cause; the shipped configs are the best |
++
++## Remaining gap: joint, about 0.5-1 us (2-6%)
++
++Cause not yet found. Leads:
++- the joint kernel's LDS conflicts, which don't depend on the operand layout;
++- its A loads compiling to `buffer_load_dword`;
++- BK 64 vs Triton's BK 128 instruction schedule.
++
++Nothing from fbtriton is needed for this loop. All three fixes were in the TLX source.
++
++## Reproduce
++
++- `python test/manual/kernels/bench_muse_spark_fused_splitk.py`
++- Server A/B: `SGLANG_USE_TLX_SPLITK_LOOP=0|1`.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/utlx_from_fbtriton.md b/python/sglang/kernels/tlx_ops/perf_notes/utlx_from_fbtriton.md
+new file mode 100644
+index 0000000000..2fd4850567
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/utlx_from_fbtriton.md
+@@ -0,0 +1,180 @@
++# What to port from fbtriton into uTLX
++
++## Background
++
++uTLX (triton-ext `extensions/utlx`, shipped as `triton-utlx-rocm`) provides the TLX language on stock Triton. Its
++`utlx_plugin/amd_ops.py` reimplements Meta's AMD-only TLX builtins with upstream ops. The module docstring says the
++results are the same but "the scheduling these ops ask for is lost". The measurements in this directory show where
++that loss costs time.
++
++## Paths
++
++- **fbtriton:** `facebookexperimental/triton`, read at `3b41e4ff41`.
++- **uTLX:**
++  - Python: `utlx_plugin/` in the wheel.
++  - Native op and pass table: `uTLXPlugin.cpp` / `ops/NewOps.cpp` in triton-ext. Ops are registered as `utlx_<name>`
++    builder methods.
++
++## Status (2026-12-09, later)
++
++Items 1, 2 and 5 are ported on triton-ext branch `plotfi/utlx-attn-parity` (commit c534852, wheel
++`triton_utlx_rocm-3.9.0.post7+attnparity`):
++- **Item 1, the vote:** `tlx.wave_vote` is a new op with a ballot lowering after the AMD to-LLVM conversion.
++  `warp_any` / `warp_all` use it, and `warp_predicate` becomes a branch inactive waves skip.
++- **Item 1, `ttg.warp_predicate`:** not ported as an op; the Python builtin emits the branch directly.
++- **Item 2:** rocdl `sched.barrier`, `sched.group.barrier` and `iglp.opt`.
++- **Item 5:** `assume_uniform` is `rocdl.readfirstlane`.
++
++The prefill kernel went from 1.31-1.46x to 1.05-1.10x FlyDSL. Item 6 landed upstream as triton-ext #199. Items 3
++and 4 (register placement, `rematerialized_range`) remain; `llvm_fn_attrs` AGPR-off covered the prefill kernel's
++need for item 3.
++
++## Ranking
++
++By measured or expected effect on the Muse Spark kernels; the cheapest item is listed first where impact is unknown.
++
++| # | Feature | fbtriton | uTLX today | Unlocks | Effort |
++|---|---|---|---|---|---|
++| 1 | Wave-uniform predication | `ttg.warp_predicate`, `ttg.warp_vote` | select over the whole body; CTA-wide `tl.max` vote | lazy rescale: prefill up to 8-9%, verify | large |
++| 2 | Scheduling hints | `rocdl.sched.barrier`, `sched.group.barrier`, `iglp.opt` | no-ops | phase fencing; less LDS-read hoisting and register pressure | **small** |
++| 3 | Register-class control | `amdgpu.register_resident`, `register_class_anchor`, `scheduled_mfma`, `mfma_commit` | validated, then dropped | about 35 `v_accvgpr` copies per tile; 238-register footprint | medium |
++| 4 | CSE-resistant index ranges | `amdgpu.rematerialized_range` | `tl.arange` | index vectors no longer spilled to AGPRs | small-medium |
++| 5 | Wave-uniform scalars | `amdgpu.assume_uniform` (`v_readfirstlane`) | returns the input | page ids and base pointers in SGPRs | small |
++| 6 | Honor the given shared layout | `local_alloc` pins any layout | pins only padded / `shared_linear` | intent preserved; not a speedup by itself here | small (Python) |
++
++### 1. Wave-uniform predication (`warp_predicate`, `warp_any`)
++
++**Why.** FlyDSL skips the softmax rescale unless some lane's max grew. A ballot makes the branch wave-uniform, so each
++wave skips the block on its own.
++- uTLX's `warp_predicate` (`amd_ops.py`) computes the body on every lane and selects the result, so the rescale
++  always runs.
++- uTLX's `warp_any` is `tl.max(pred) != 0` over the whole CTA. That is a cross-warp LDS reduction plus a barrier.
++- Using that program-wide vote as an `if` measured 4-18% slower than always rescaling.
++- The ceiling for skipping the rescale is 8-9% of prefill. Verify has the same pattern.
++
++**fbtriton pieces.**
++- Ops: `include/triton/Dialect/TritonGPU/IR/TritonGPUOps.td`:
++  - `TTG_WarpPredicateOp` (line 997), with `ttg.predicate_yield`;
++  - `TTG_WarpVoteOp` (line 1145).
++- Verifiers: `lib/Dialect/TritonGPU/IR/Ops.cpp` (`WarpVoteOp::verify`, line 2332).
++- Lowering:
++  - `warp_vote`: `lib/Conversion/TritonGPUToLLVM/SPMDOpToLLVM.cpp` (`WarpVoteOpConversion`, line 30).
++  - `warp_predicate` on AMD: `third_party/amd/lib/TritonAMDGPUToLLVM/ConvertWarpSpecializeToLLVM.cpp`
++    (`lowerOneWarpPredicate`, line 175; `lowerWarpPredicateOps`, line 375).
++  - Legality: `TritonGPUToLLVM.cpp:225-248`. Consumers: `MemoryOpToLLVM.cpp:1044`.
++- Layout handling through the region: `lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp` (about 66
++  references), TLX `PropagateLayout.cpp` / `Fixup.cpp`. Also `Membar.cpp` and `TritonToTritonGPUPass.cpp`.
++- Frontend: `third_party/tlx/language/tlx/utility.py:195`, `warp_ops.py:26`. Builder: `triton_tlx.cc`
++  (`create_warp_vote` line 1130, `create_warp_predicate_op` line 1755).
++
++**Porting notes.** This is the largest port.
++- A plugin cannot add ops to the TTG dialect, so uTLX would define both ops in its own dialect. It would need:
++  - a lowering pass;
++  - stock layout-conversion removal and Membar to treat the region as opaque, or teaching them about it.
++- A smaller first step: a wave-level `warp_any` that lowers to an AMD ballot (`llvm.amdgcn.ballot`) and returns a
++  per-wave-uniform `i1`, then an `scf.if` on it.
++  - uTLX already registers `utlx_vote_ballot_sync`, as `ttng.vote_ballot_sync` (NVIDIA). Whether it lowers on AMD
++    has not been checked.
++  - The difficulty is that stock Triton treats an `scf.if` condition as program-uniform. The body must not contain
++    layout conversions that insert barriers. That holds for the rescale (an elementwise multiply).
++
++**Validate.** Port, then rerun the `RESCALE=2` ablation in the prefill A/B with the real primitive.
++
++### 2. Scheduling hints (`amd_sched_barrier`, `amd_sched_group_barrier`, `amd_iglp_opt`)
++
++**Why.** FlyDSL fences each phase of its loop (LDS reads, exponent math, exps, MFMAs). Without fences LLVM hoists every
++K/V LDS read to the top of the iteration, which raises live registers and contributes to TLX's 2-vs-3-wave occupancy.
++Variants 2/3 of `iglp_opt` interleave the exp unit with MFMAs for attention. In uTLX all three emit nothing
++(`amd_ops.py:420`, `:434`). The HIP option `schedule_hint` also has no effect.
++
++**fbtriton pieces.** The builder creates the ROCDL ops directly, with no dialect or pass work:
++`third_party/tlx/dialect/triton_tlx.cc:1105-1119`
++- `ROCDL::SchedBarrier(mask)`;
++- `ROCDL::SchedGroupBarrier(mask, size, groupId)`;
++- `ROCDL::IglpOpt(variant)`.
++
++Optional: `TritonAMDGPUSchedGroupBarrierScheduler` (`third_party/amd/include/TritonAMDGPUTransforms/Passes.td:520`).
++It annotates TTGIR ops with their final machine-instruction class and count, so group sizes stay correct after
++lowering.
++
++**Porting notes.** Stock libtriton already registers the ROCDL dialect (`rocdl.sched.barrier`, `rocdl.iglp.opt` and
++`rocdl.sched.group.barrier` are in `libtriton.so`), and stock Gluon emits `create_amd_sched_barrier`. So this is:
++- three `utlx_amd_*` entries in the uTLX op table;
++- replacing the two no-op bodies in `amd_ops.py`.
++
++Check that the ops keep their position through TTGIR passes, as they do in Gluon. **The cheapest item here; do it first.**
++
++**Validate.** Add fences to `muse_extend_tlx.py` matching FlyDSL's phases. Compare VGPR+AGPR count and occupancy, then
++time.
++
++### 3. Register-class control (`amd_register_resident`, `amd_register_class_anchor`, `amd_scheduled_mfma` / `amd_dot`, `amd_mfma_commit`)
++
++**Why.** TLX prefill keeps MFMA operands and results in AGPRs, so each tile has about 35 `v_accvgpr` copies.
++- Q^T is copied between AGPRs every iteration, and index vectors spill to AGPRs.
++- Total: 128 VGPR + 110 AGPR = 238, so 2 waves; FlyDSL uses 156 VGPR and gets 3 waves.
++- `amdgpu-agpr-alloc=0` (all VGPR) gains only 0-3%, so the fix is placement, not a global switch.
++
++**fbtriton pieces.**
++- Ops: `third_party/amd/include/Dialect/TritonAMDGPU/IR/TritonAMDGPUOps.td`: `RegisterResidentOp` (line 1160),
++  `RegisterClassAnchorOp` (line 1193), `ScheduledMfmaOp`, `MfmaCommitOp`.
++- Lowering: `third_party/amd/lib/TritonAMDGPUToLLVM/DotOpToLLVM.cpp`, `DotOpToLLVM/MFMA.cpp`,
++  `TritonGPUToLLVM.cpp`.
++- Builder: `triton_tlx.cc:231-300`. Frontend: `third_party/tlx/language/tlx/mma_ops.py:128` and onward.
++
++**Porting notes.** These are amdgpu-dialect ops that stock Triton does not have, and `scheduled_mfma` needs its own
++MFMA lowering. Port `register_resident` and `register_class_anchor` first (tied inline-asm constraints); the MFMA
++ops after.
++
++### 4. `rematerialized_range`
++
++**Why.** `tl.arange` results get CSE'd and kept live across the loop. In TLX prefill they end up spilled to AGPRs.
++fbtriton's op keeps copies with distinct identities apart, so each range is recomputed next to its use.
++
++**fbtriton pieces.** `amdgpu::RematerializedRangeOp`, built at `triton_tlx.cc` around line 220. Frontend in
++`mma_ops.py`.
++
++### 5. `assume_uniform`
++
++**Why.** TLX loads page ids per lane: 4 loads per tile plus 64-bit address math and masks, about 20 VALU per tile, and
++VMEM is 1.37x FlyDSL's. FlyDSL keeps page ids wave-uniform in scalar buffer descriptors.
++
++**fbtriton pieces.** `amdgpu::AssumeUniformOp` (`TritonAMDGPUOps.td`), lowered to `v_readfirstlane` in
++`third_party/amd/lib/TritonAMDGPUToLLVM/SPMDOpToLLVM.cpp:69`. Builder: `triton_tlx.cc:1935`. Also handled in
++`third_party/amd/lib/Analysis/AxisInfoExt.cpp`.
++
++**Porting notes.** One op and one lowering pattern.
++
++### 6. Honor `swizzled_shared_layout_encoding` in `local_alloc`
++
++**Why.** uTLX `local_alloc` (`utlx_plugin/mem_ops.py`) pins only padded and `shared_linear` encodings. It silently
++drops a swizzled one and lets its layout pass choose. fbtriton's `local_alloc` (`third_party/tlx/language/tlx/mem_ops.py:437`)
++uses the layout it is given.
++
++**Measured (2026-12-09).** Routing swizzled encodings through uTLX's `_local_alloc_pinned` is a three-line Python
++change.
++- It compiles for the prefill K/V buffers and stays correct.
++- The copies remain direct-to-LDS, with the swizzle applied as per-lane address permutes.
++- It is 5-10% slower for this kernel.
++
++So port it for faithfulness, and to stop silently ignoring user input. It does not by itself recover FlyDSL's
++conflict-free LDS. That also needs the swizzle folded into uniform per-page address math. Whether fbtriton's AMD
++backend accepts the exact FlyDSL XOR pattern for direct-to-LDS copies has not been verified; upstream rejects it.
++
++## Not needed from fbtriton
++
++- **Split-K loop:** the gap was loop structure, fixed in the TLX source (`splitk_loop_vs_triton.md`).
++- **All-reduce:** already faster than aiter at its sizes (`allreduce_vs_aiter.md`).
++- **Verify norm-gate and grid sizing:** SGLang-side changes (`paged_attn_verify_vs_flydsl.md`).
++
++## Already-known functional gaps (not performance)
++
++These are tracked separately in the uTLX gaps work; listed so this page is complete:
++- `tlx.dot_scaled` is missing. Kernels here use `tl.dot_scaled` with pinned MFMA layouts instead.
++- `amd_packed_dot2`, for BF16 GEMV.
++- `local_slice` with runtime offsets.
++- The `amd_mfma_layout(tiles_per_warp=)` keyword.
++- fbtriton's `JITFunction.c_cache` fast-launch cache.
++
++**`moe_routing` check.** Upstream `tlx.ops.moe_routing` is not vendored. Its `tl.where` on a `require_layout` tensor
++failed `arith.select` verification on 3.9.0.post4 (uTLX gap G2, fixed in triton-ext). Recheck it on the installed
++post6 before vendoring.
+diff --git a/python/sglang/kernels/tlx_ops/perf_notes/wins_and_losses.md b/python/sglang/kernels/tlx_ops/perf_notes/wins_and_losses.md
+new file mode 100644
+index 0000000000..b0aab5a94d
+--- /dev/null
++++ b/python/sglang/kernels/tlx_ops/perf_notes/wins_and_losses.md
+@@ -0,0 +1,47 @@
++# Where TLX wins and loses against the kernels it replaces (Muse Spark, MI355X, 2026-12-09)
++
++Ratios are TLX time / alternative time, so below 1.00 means TLX is faster.
++
++**Configuration:**
++- uTLX: the local `triton-utlx-rocm 3.9.0.post7+attnparity` build (triton-ext `plotfi/utlx-attn-parity`), unless a
++  row says post6.
++- Microbenchmarks: one GPU, CUDA-graph replay. Server numbers: TP8 with the TLX flags on.
++
++The per-kernel notes beside this file have the details; `TODO.md` lists the follow-ups.
++
++## Where TLX is worse
++
++| Case | TLX / alternative | Why, and status |
++|---|---|---|
++| **Verify attention, graph replay, 2+ requests at 32K+ context** | **1.03-1.21** vs FlyDSL `muse_verify_fly`; 1.21 at 2 x 131K and 2 x 190K, 1.20 at 4 x 32K | The vendored decode kernel splits 256 keys over 4 warps, so every tile pays 20 barriers plus LDS round trips for the cross-warp max/sum. Its split count is a power of two. TODO items 4-6. [`paged_attn_verify_vs_flydsl.md`] |
++| Verify attention, cold L2, 4 x 131K | 1.06 vs FlyDSL | Grid quantization: about 512 programs on 256 CUs. TODO item 5. |
++| **Prefill attention** (`muse_extend_tlx`) | **1.05-1.11** vs FlyDSL `muse_extend_fly`; 1.11-1.23 on uTLX post6 | 36 VGPRs spill at 3 waves, LDS bank conflicts, page ids loaded per lane. Down from 1.25-1.46. TODO item 1. [`paged_attn_prefill_vs_flydsl.md`] |
++| Joint (router/pooler) split-K main loop | 1.02-1.05 vs the Triton loop; 1.06 in the server (21.5 vs 20.2-20.3 us) | About 1 us per launch, cause unknown. TODO item 13. [`splitk_loop_vs_triton.md`] |
++| One-stage all-reduce at 192 KiB and above | slower than aiter | Not used: `SGLANG_TLX_ALLREDUCE_MAX_BYTES` = 128 KiB keeps aiter for larger sizes. A zero-copy two-stage needs graph-buffer registration (TODO item 12). [`allreduce_vs_aiter.md`] |
++| Two-stage all-reduce with copy-in, 128 KiB | 7.5 vs 7.05 us (aiter) | Not used; the one-stage kernel wins at this size. |
++| Vendored `tlx.ops` `paged_attention_prefill` (BF16 Q) | about 4.5 vs FlyDSL | Not used; the FP8 `muse_extend_tlx` replaced it. |
++| `tlx.ops` paged decode auto plan for 8 query tokens (LDS path) | 1.2-2.5 vs FlyDSL | Not used; `muse_verify_tlx` forces the direct-KV plan. |
++
++## Where TLX is better
++
++| Case | TLX / alternative |
++|---|---|
++| **All-reduce, 64 KiB** (MoE output) | **0.62**: 5.1 vs 8.2 us, aiter `ar_ll_gfx9` (TP8, slowest rank) |
++| All-reduce, 128 KiB (o_proj output) | 0.91: 6.45 vs 7.05 us, aiter `cross_device_reduce_2stage` |
++| **Verify attention, one request, any context** (graph replay) | **0.80-1.02** vs FlyDSL |
++| Verify attention, cold L2, 1 x 190K | **0.73**: 28.9 vs 39.4 us |
++| Verify attention, cold L2, 8 x 131K | 0.92: 102.7 vs 111.3 us |
++| Verify attention, cold L2, 8 x 32K | 0.96: 32.1 vs 33.4 us |
++| **Verify attention in the server, per full-layer call** | **0.92**: 39.4 vs 42.6 us (partition 28.3 + reduce 4.8 + a separate 6.3 us norm-gate launch, against FlyDSL 37.8 + fused reduce/norm-gate) |
++| **Prefill attention vs the Triton-family alternative** (Gluon `muse_extend_gluon`) | **0.71-0.84**: 486 vs 682 us at prefix 0, 10.45 vs 12.49 ms at prefix 168K |
++| QKV split-K main loop | 0.98-1.00 vs the Triton loop (m = 8: 0.983, m = 16: 0.997); server parity, 11.85 vs 11.8-11.9 us |
++| Fused norm (one spot check, 12/04) | 4.9 vs 8.9 us, Triton `_fused_norm_residual` |
++
++## Caveats
++
++- **Kernel wins vs end-to-end.** The all-reduce wins do not show up in step time. Each call's duration is dominated
++  by waiting for the slowest rank (about 165 us per call either way).
++- **The collective stalls are not TLX-specific.** They hit TLX, aiter and NCCL collectives, and even compute
++  kernels: a 1.1 s `_moe_gemm_kernel` in the 12/09 profile. Kernel comparisons here exclude them. TODO item 8.
++- **Not compared yet.** The TLX mm GEMM, MoE, boundary norm and router GEMM have no A/B against a Triton, FlyDSL or
++  aiter version. They are about 18% of GPU time without stalls. TODO item 21.
+-- 
+2.53.1-Meta
+

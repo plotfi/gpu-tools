@@ -1,0 +1,17 @@
+sglang (muse-spark)   a55ab7d5ae1bba59ac351e55026fe7f7644ecc5f  Support Muse Spark Open
+sglang (main, kernel) e838360ffd706c1a45a390e30d4c9f01c56bf81c  [Fix] HiCache: Reject partial L3 prefetch allocation for hybrid models (#48421)
+aiter                 4ad99832823dde2315b361cbd3b54b1c5c12acd5  [Tune] Add GLM-5.3 BF16 GEMM configs for gfx950 (#5060)
+composable_kernel     af9e1d1f1ae347c22feeb08fd2d42645075e0c5d
+ROCm                  7.0.2.1
+python                Python 3.12.15
+torch                 2.10.0+rocm7.0 hip 7.0.51831
+amd-aiter             0.1.21.dev48+g4ad998328.d20261105
+amdsmi                26.0.2+a0f84da9
+flydsl                0.3.2
+sglang                0.5.24.dev1+ga55ab7d5a
+sglang-kernel         0.4.10
+triton-rocm           3.6.0
+xgrammar              0.2.7
+GPU                   gfx950 x 8
+base model snapshot   0fb02478b02565b2ce7fc57e6051c91172774ac9
+draft model snapshot  46c90f412549c472941a68382d91a99e5e6372a0

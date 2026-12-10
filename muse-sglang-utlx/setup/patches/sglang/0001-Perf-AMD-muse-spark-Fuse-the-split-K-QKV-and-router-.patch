@@ -1,0 +1,1378 @@
+From fbe820a797ef76d21cbc2768a7c7f4a2b7c0c410 Mon Sep 17 00:00:00 2001
+From: Puyan Lotfi <puyan@puyan.org>
+Date: Fri, 4 Dec 2026 18:16:44 -0800
+Subject: [PATCH 1/6] [Perf] [AMD] muse-spark: Fuse the split-K QKV and
+ router/pooler GEMMs with their epilogues
+
+On gfx950 the attention QKV + gate projection (1-32 rows) and the joint router/pooler front (8 and 16 rows) each ran
+as two launches: _dense_partial wrote FP32 split-K partials, then _qkv_epilogue / _joint_epilogue summed them. Each is
+now one launch in which the program that finishes a tile sums the partials and runs the epilogue, bitwise equal to
+the two-launch path (the reference epilogues' FP32 summation orders are reproduced explicitly).
+
+The GEMM main loop is selectable for A/B: SGLANG_USE_TLX_SPLITK_LOOP picks the TLX direct-to-LDS loop (default) or
+the Triton tl.dot loop; both give the same bits. SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK=0 restores the two-launch
+path. Review order: gemm/splitk_tile.py and gemm/tlx_splitk.py (shared main loops and the cross-program handoff),
+then the two fused ops, then the call-site hooks and the test.
+---
+ .../ops/attention/qk_norm_rope_cache.py       |  23 ++
+ .../qkv_proj_qk_norm_rope_cache_fused.py      | 320 ++++++++++++++++
+ python/sglang/kernels/ops/gemm/splitk_tile.py | 122 +++++++
+ python/sglang/kernels/ops/gemm/tlx_splitk.py  | 106 ++++++
+ .../ops/moe/joint_router_pooler_topk_fused.py | 345 ++++++++++++++++++
+ .../kernels/ops/moe/router_pooler_topk.py     |  10 +
+ python/sglang/srt/environ.py                  |   8 +
+ .../kernels/bench_muse_spark_fused_splitk.py  | 164 +++++++++
+ .../ops/gemm/test_muse_spark_fused_splitk.py  | 168 +++++++++
+ 9 files changed, 1266 insertions(+)
+ create mode 100644 python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py
+ create mode 100644 python/sglang/kernels/ops/gemm/splitk_tile.py
+ create mode 100644 python/sglang/kernels/ops/gemm/tlx_splitk.py
+ create mode 100644 python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py
+ create mode 100644 test/manual/kernels/bench_muse_spark_fused_splitk.py
+ create mode 100644 test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py
+
+diff --git a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index 1c24019fa9..03be0cf03d 100644
+--- a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -264,6 +264,29 @@ def qkv_proj_qk_norm_rope_cache(
+     assert x.is_contiguous() and weight.is_contiguous()
+     assert cache_k.dtype == cache_v.dtype == torch.float8_e4m3fn
+     assert cache_k.is_contiguous() and cache_v.is_contiguous()
++    from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
++
++    if fused_splitk_enabled(x):
++        from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
++            qkv_proj_qk_norm_rope_cache_fused,
++        )
++
++        return qkv_proj_qk_norm_rope_cache_fused(
++            x,
++            weight,
++            positions,
++            cos_sin,
++            cache_k,
++            cache_v,
++            locations,
++            mapping,
++            eps,
++            q_scale,
++            k_scale,
++            v_scale,
++            num_heads=num_heads,
++            num_kv_heads=num_kv_heads,
++        )
+     # Tuned at N 2304 (TP8); not re-tuned for N 4608.
+     block_n, block_k, split_k, warps, stages = next(
+         cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
+diff --git a/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py b/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py
+new file mode 100644
+index 0000000000..dd4291ac19
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py
+@@ -0,0 +1,320 @@
++"""``qkv_proj_qk_norm_rope_cache`` in one launch (gfx950): the QKV + gate split-K projection fused with the
++QK-norm / RoPE / FP8-cache epilogue, bitwise equal to ``_dense_partial`` + ``_qkv_epilogue``.
++
++Every program computes one split-K partial of a ``BM x 64`` tile (64 columns = one head of Q, K, V or the gate) with
++the main loop ``SGLANG_USE_TLX_SPLITK_LOOP`` selects, stores it, and takes the tile's ticket (``splitk_tile``); the last
++of the tile's ``SK`` programs sums the partials in ``_qkv_epilogue``'s order and runs that head's epilogue. No program
++waits for another.
++
++Bitwise equality with the two-launch path rests on reproducing its FP32 summation orders on gfx950, which depend on
++``_qkv_epilogue``'s one-wave layouts rather than on anything this kernel does; the helpers below state each order
++explicitly as chains of size-2 reductions (exactly one add each), so they do not depend on this kernel's layouts.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.gemm.splitk_tile import (
++    lds_bases,
++    tile_counters,
++    triton_splitk_partial,
++    use_tlx_loop,
++    wait_stores,
++)
++
++try:
++    from sglang.kernels.ops.gemm.tlx_splitk import tlx_splitk_partial
++except Exception:  # noqa: BLE001  (no TLX: only the Triton loop is compiled)
++    tlx_splitk_partial = None
++
++D = 64
++SK = 8  # = _qkv_epilogue's split count, whose summation order _sum_partials reproduces
++# max rows -> (BM, BK, warps, stages): ``stages`` is num_stages for the Triton loop and the LDS buffer count for
++# the TLX loop. Measured on MI355X at N 2304 (TP8), graph replay, weights not cached; every entry is bitwise equal.
++TRITON_LAUNCH = ((16, (16, 64, 4, 4)), (32, (32, 128, 8, 2)))
++TLX_LAUNCH = ((16, (16, 128, 4, 3)), (32, (32, 128, 4, 3)))
++
++
++@triton.jit
++def _sum_partials(part, BM: tl.constexpr, D: tl.constexpr):
++    """Sum of ``part [8, BM, D]`` over the splits in ``_qkv_epilogue``'s order. Its ``[8, 64]`` one-wave layout holds
++    splits s and s + 4 in one thread, then shuffles across lane rows with xor 2 and xor 1:
++    ``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))``."""
++    a = tl.sum(tl.reshape(part, (2, 4 * BM * D)), axis=0)
++    b = tl.sum(tl.reshape(a, (2, 2 * BM * D)), axis=0)
++    c = tl.sum(tl.reshape(b, (2, BM * D)), axis=0)
++    return tl.reshape(c, (BM, D))
++
++
++@triton.jit
++def _sum_squares_rows(f, BM: tl.constexpr, D: tl.constexpr):
++    """``tl.sum(f * f)`` of each row of ``f [BM, 64]`` in the order of ``_qkv_epilogue``'s norm: 16 lanes of 4
++    consecutive elements, each lane ``(e0 + e2) + (e1 + e3)``, then lanes xor 8, 4, 2, 1. ``f`` is BF16-rounded, so the
++    squares are exact and FMA contraction cannot change them."""
++    tl.static_assert(D == 64)
++    x = f * f
++    x = tl.sum(tl.reshape(x, (BM, 16, 2, 2)), axis=2)
++    x = tl.sum(x, axis=2)
++    x = tl.sum(tl.reshape(x, (BM, 2, 8)), axis=1)
++    x = tl.sum(tl.reshape(x, (BM, 2, 4)), axis=1)
++    x = tl.sum(tl.reshape(x, (BM, 2, 2)), axis=1)
++    return tl.sum(x, axis=1)
++
++
++@triton.jit
++def _norm_rope_rows(
++    x,
++    rows,
++    rmask,
++    COS,
++    POS,
++    eps,
++    scale,
++    BM: tl.constexpr,
++    D: tl.constexpr,
++    ROPE: tl.constexpr,
++    Q_SCALE: tl.constexpr,
++    COS_STRIDE: tl.constexpr,
++):
++    """``qk_norm_rope_cache._norm_rope`` on ``BM`` rows (row ``i`` at position ``POS[rows[i]]``)."""
++    d = tl.arange(0, D)
++    f = x.to(tl.float32)
++    inv = tl.rsqrt(_sum_squares_rows(f, BM, D) / D + eps)
++    value = (f * inv[:, None]).to(tl.bfloat16).to(tl.float32)
++    if Q_SCALE:
++        value = (value * scale).to(tl.bfloat16).to(tl.float32)
++    if ROPE:
++        pos = tl.load(POS + rows, mask=rmask, other=0)
++        base = COS + pos[:, None] * COS_STRIDE + d[None, :] // 2
++        cosine = tl.load(base).to(tl.bfloat16).to(tl.float32)
++        sine = tl.load(base + D // 2).to(tl.bfloat16).to(tl.float32)
++        other = tl.reshape(tl.flip(tl.reshape(value, (BM, D // 2, 2)), 2), (BM, D))
++        rotated = tl.where(d[None, :] % 2 == 0, -other, other)
++        first = (value * cosine).to(tl.bfloat16).to(tl.float32)
++        second = (rotated * sine).to(tl.bfloat16).to(tl.float32)
++        value = first + second
++    return value.to(tl.bfloat16)
++
++
++@triton.jit
++def _cache_rows(
++    VAL,
++    C,
++    SCALE_PTR,
++    LOC,
++    MAP,
++    rows,
++    rmask,
++    kh,
++    HK: tl.constexpr,
++    D: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++):
++    """``VAL / SCALE`` (FP8) into the paged cache rows ``LOC[rows]`` (through ``MAP``); slot < 0 is skipped."""
++    d = tl.arange(0, D)
++    slot = tl.load(LOC + rows, mask=rmask, other=-1).to(tl.int64)
++    if HAS_MAP:
++        slot = tl.where(
++            slot >= 0, tl.load(MAP + slot, mask=slot >= 0, other=-1).to(tl.int64), -1
++        )
++    tl.store(
++        C + slot[:, None] * HK * D + kh * D + d[None, :],
++        VAL.to(tl.float32) / tl.load(SCALE_PTR),
++        mask=(slot >= 0)[:, None],
++    )
++
++
++@triton.jit
++def _qkv_fused_kernel(
++    X,
++    W,
++    P,
++    CNT,
++    POS,
++    COS,
++    LOC,
++    MAP,
++    KC,
++    VC,
++    QO,
++    KO,
++    VO,
++    GO,
++    KS,
++    VS,
++    M: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BK: tl.constexpr,
++    SK: tl.constexpr,
++    HQ: tl.constexpr,
++    HK: tl.constexpr,
++    D: tl.constexpr,
++    EPS: tl.constexpr,
++    SCALE: tl.constexpr,
++    ROPE: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++    COS_STRIDE: tl.constexpr,
++    TLX: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++):
++    pn, pm, pk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    m = pm * BM + tl.arange(0, BM)
++    n = pn * D + tl.arange(0, D)
++    if TLX:
++        acc = tlx_splitk_partial(
++            X,
++            W,
++            m,
++            n,
++            pk * (K // SK),
++            M,
++            K,
++            BM,
++            D,
++            BK,
++            K // SK // BK,
++            NB,
++            A_BASES,
++            B_BASES,
++            ".cg",
++        )
++    else:
++        acc = triton_splitk_partial(
++            X, W, m, n, pk * (K // SK), M, K, BM, D, BK, K // SK // BK, ".cg"
++        )
++    rmask = m < M
++    tl.store(
++        P + pk * M * N + m[:, None] * N + n[None, :],
++        acc,
++        rmask[:, None],
++        cache_modifier=".wt",
++    )
++    wait_stores(pk)
++    tl.debug_barrier()
++    tile = pm * (N // D) + pn
++    ticket = tl.atomic_add(CNT + tile, 1, sem="relaxed", scope="gpu")
++    if ticket == SK - 1:
++        d = tl.arange(0, D)
++        s = tl.arange(0, SK)
++        part = tl.load(
++            P + s[:, None, None] * M * N + m[None, :, None] * N + n[None, None, :],
++            rmask[None, :, None],
++            other=0,
++            cache_modifier=".cv",
++        )
++        value = _sum_partials(part, BM, D).to(tl.bfloat16)
++        if pn < HQ:
++            q = _norm_rope_rows(
++                value, m, rmask, COS, POS, EPS, SCALE, BM, D, ROPE, True, COS_STRIDE
++            )
++            tl.store(QO + m[:, None] * HQ * D + pn * D + d[None, :], q, rmask[:, None])
++        elif pn < HQ + HK:
++            kh = pn - HQ
++            k = _norm_rope_rows(
++                value, m, rmask, COS, POS, EPS, 1.0, BM, D, ROPE, False, COS_STRIDE
++            )
++            tl.store(KO + m[:, None] * HK * D + kh * D + d[None, :], k, rmask[:, None])
++            _cache_rows(k, KC, KS, LOC, MAP, m, rmask, kh, HK, D, HAS_MAP)
++        elif pn < HQ + 2 * HK:
++            kh = pn - HQ - HK
++            tl.store(
++                VO + m[:, None] * HK * D + kh * D + d[None, :], value, rmask[:, None]
++            )
++            _cache_rows(value, VC, VS, LOC, MAP, m, rmask, kh, HK, D, HAS_MAP)
++        else:
++            tl.store(
++                GO + m[:, None] * HQ * D + (pn - HQ - 2 * HK) * D + d[None, :],
++                value,
++                rmask[:, None],
++            )
++        tl.store(CNT + tile, 0)
++
++
++def qkv_proj_qk_norm_rope_cache_fused(
++    x,
++    weight,
++    positions,
++    cos_sin,
++    cache_k,
++    cache_v,
++    locations,
++    mapping,
++    eps,
++    q_scale,
++    k_scale,
++    v_scale,
++    *,
++    num_heads,
++    num_kv_heads,
++    use_tlx=None,
++    partials=None,
++):
++    """``qk_norm_rope_cache.qkv_proj_qk_norm_rope_cache`` (same arguments and results) in one launch. ``use_tlx``
++    (default ``use_tlx_loop()``) picks the main loop; ``partials`` (FP32 ``[8, M, N]``) is a test hook."""
++    m, k = x.shape
++    hq, hk = num_heads, num_kv_heads
++    n = (2 * hq + 2 * hk) * D
++    assert 0 < m <= 32 and k == 8192 and weight.shape == (n, k)
++    assert (
++        x.dtype == weight.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and weight.is_contiguous()
++    )
++    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
++    bm, bk, warps, stages = next(
++        cfg for rows, cfg in (TLX_LAUNCH if use_tlx else TRITON_LAUNCH) if m <= rows
++    )
++    grid_m = triton.cdiv(m, bm)
++    dev = x.device
++    if partials is None:
++        partials = torch.empty((SK, m, n), device=dev, dtype=torch.float32)
++    qo = torch.empty((m, hq * D), device=dev, dtype=torch.bfloat16)
++    ko = torch.empty((m, hk * D), device=dev, dtype=torch.bfloat16)
++    vo = torch.empty_like(ko)
++    go = torch.empty_like(qo)
++    a_bases, b_bases = lds_bases(bm, D, bk) if use_tlx else ((), ())
++    _qkv_fused_kernel[(n // D, grid_m, SK)](
++        x,
++        weight,
++        partials,
++        tile_counters(dev, grid_m * (n // D)),
++        positions,
++        cos_sin,
++        locations,
++        mapping,
++        cache_k,
++        cache_v,
++        qo,
++        ko,
++        vo,
++        go,
++        k_scale,
++        v_scale,
++        m,
++        n,
++        k,
++        bm,
++        bk,
++        SK,
++        hq,
++        hk,
++        D,
++        float(eps),
++        float(q_scale),
++        cos_sin is not None,
++        mapping is not None,
++        cos_sin.stride(0) if cos_sin is not None else D,
++        use_tlx,
++        stages,
++        a_bases,
++        b_bases,
++        num_warps=warps,
++        num_stages=1 if use_tlx else stages,
++        matrix_instr_nonkdim=16,
++    )
++    return qo, ko, vo, go
+diff --git a/python/sglang/kernels/ops/gemm/splitk_tile.py b/python/sglang/kernels/ops/gemm/splitk_tile.py
+new file mode 100644
+index 0000000000..fd0725a6e5
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/splitk_tile.py
+@@ -0,0 +1,122 @@
++"""Shared pieces of the fused split-K projections of ROCm Muse Spark (gfx950): one launch that computes a small-M
++``x @ W.T`` as split-K partials and runs the consumer's epilogue in the program that finishes each tile.
++
++* ``triton_splitk_partial``: one program's split-K partial with ``_dense_partial``'s ``tl.dot`` loop (same bits).
++* ``use_tlx_loop``: whether the fused kernels compile the TLX main loop (``tlx_splitk.tlx_splitk_partial``, direct-to-LDS
++  loads) or ``triton_splitk_partial``, from ``SGLANG_USE_TLX_SPLITK_LOOP``. Both give the same bits, so the switch is a
++  pure A/B of the two loops.
++* Handoff between the programs of a tile: partials are stored write-through (``.wt``); each thread waits for its
++  stores (``wait_stores``) before the workgroup barrier and the tile's ticket, a device-scope atomic, which the hardware
++  performs past every XCD's L2; the program that finishes the tile reads the partials with ``.cv``. No L2 writeback or
++  invalidate is needed (an agent-scope ``buffer_wbl2`` per thread made the kernel 5x slower).
++* ``tile_counters``: the zeroed int32 tickets, one buffer per (device, stream), which the kernels reset after use.
++"""
++
++import functools
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.srt.environ import envs
++
++
++@triton.jit
++def triton_splitk_partial(
++    X,
++    W,
++    rows,
++    cols,
++    k0,
++    M: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    KT: tl.constexpr,
++    CACHE: tl.constexpr,
++):
++    """FP32 ``[BM, BN]`` partial of ``X [M, K] @ W[N, K].T`` over ``KT`` K tiles from ``k0`` (``_dense_partial``'s
++    loop; ``num_stages`` software-pipelines it)."""
++    k = k0 + tl.arange(0, BK)
++    ap = X + rows[:, None] * K + k[None, :]
++    bp = W + cols[None, :] * K + k[:, None]
++    acc = tl.zeros((BM, BN), tl.float32)
++    for _ in range(KT):
++        a = tl.load(ap, rows[:, None] < M, other=0)
++        b = tl.load(bp, cache_modifier=CACHE)
++        acc = tl.dot(a, b, acc)
++        ap += BK
++        bp += BK
++    return acc
++
++
++@triton.jit
++def wait_stores(anchor):
++    """``s_waitcnt vmcnt(0)``: this thread's (write-through) stores have completed, so they are visible past L2."""
++    return tl.inline_asm_elementwise(
++        "s_waitcnt vmcnt(0)",
++        "=v,v,~{memory}",
++        [anchor],
++        dtype=tl.int32,
++        is_pure=False,
++        pack=1,
++    )
++
++
++@functools.cache
++def tlx_available() -> bool:
++    try:
++        from sglang.kernels.ops.gemm import tlx_splitk  # noqa: F401
++    except Exception:  # noqa: BLE001  (no uTLX / fbtriton TLX in this Triton)
++        return False
++    return True
++
++
++def use_tlx_loop() -> bool:
++    """``SGLANG_USE_TLX_SPLITK_LOOP``, unless this Triton has no TLX."""
++    return envs.SGLANG_USE_TLX_SPLITK_LOOP.get() and tlx_available()
++
++
++def lds_bases(bm: int, bn: int, bk: int):
++    """The TLX loop's LDS layout bases (hashable constexprs); placeholders for the Triton loop."""
++    if not tlx_available():
++        return (), ()
++    from sglang.kernels.ops.gemm.tlx_splitk import lds_bases as bases
++
++    return bases(bm, bn, bk)
++
++
++@functools.cache
++def fused_splitk_supported(device_index: int) -> bool:
++    """gfx950 only: the handoff relies on gfx9 ``s_waitcnt vmcnt`` and its sc0 / sc1 write-through semantics. At least
++    32 CUs, so the few programs that wait in the router front always leave room for the programs they wait for."""
++    props = torch.cuda.get_device_properties(device_index)
++    return "gfx950" in props.gcnArchName and props.multi_processor_count >= 32
++
++
++def fused_splitk_enabled(x: torch.Tensor) -> bool:
++    return (
++        envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.get()
++        and x.is_cuda
++        and torch.version.hip is not None
++        and fused_splitk_supported(
++            x.device.index
++            if x.device.index is not None
++            else torch.cuda.current_device()
++        )
++    )
++
++
++_counters: dict = {}
++
++
++def tile_counters(device: torch.device, count: int) -> torch.Tensor:
++    """At least ``count`` zeroed int32 tickets for launches on the current stream of ``device``. The kernels leave
++    them zeroed, so graph replays reuse them; a separate buffer per stream keeps concurrent streams apart."""
++    key = (device, torch.cuda.current_stream(device).cuda_stream)
++    buf = _counters.get(key)
++    if buf is None or buf.numel() < count:
++        buf = torch.zeros(max(count, 256), device=device, dtype=torch.int32)
++        _counters[key] = buf
++    return buf
+diff --git a/python/sglang/kernels/ops/gemm/tlx_splitk.py b/python/sglang/kernels/ops/gemm/tlx_splitk.py
+new file mode 100644
+index 0000000000..f89c8822bb
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/tlx_splitk.py
+@@ -0,0 +1,106 @@
++"""TLX split-K main loop of the fused Muse Spark projections (gfx950), the TLX side of the
++``SGLANG_USE_TLX_SPLITK_LOOP`` A/B (``splitk_tile.triton_splitk_partial`` is the Triton side; both give the same
++bits).
++
++One program's split-K partial of a ``BM x BN`` tile of ``X [M, K] @ W[N, K].T``: the A rows and the K-contiguous
++``nn.Linear`` weight stream through ``NB`` padded, swizzled LDS buffers with direct-to-LDS buffer loads
++(``tlx.buffer_load_to_local``) and async commit / wait groups, ``NB - 2`` groups in flight while the MFMA consumes the
++oldest buffer (the pipeline of the vendored ``tlx.ops`` mm ``_row_major_direct_kernel``). The MFMA accumulates the K
++tiles in order, so the partial has the bits of ``_dense_partial``'s ``tl.dot`` loop.
++
++Weight streaming gains nothing from the LDS round trip, so this loop trails the Triton one; track the gap with
++``test/manual/kernels/bench_muse_spark_fused_splitk.py``.
++"""
++
++import triton
++import triton.language as tl
++import triton.language.extra.tlx as tlx
++
++from sglang.kernels.tlx_ops.kernels.mm.gfx950 import _wg_swizzled_offset_bases
++
++
++def lds_bases(bm, bn, bk):
++    """(A bases, B bases) of the padded LDS layouts, as hashable constexprs: A ``[BM, BK]`` and B ``[BK, BN]``, both
++    K-contiguous."""
++
++    def hashable(bases):
++        return tuple(tuple(b) for b in bases)
++
++    return hashable(_wg_swizzled_offset_bases((bm, bk), 1)), hashable(
++        _wg_swizzled_offset_bases((bk, bn), 0)
++    )
++
++
++@triton.jit
++def tlx_splitk_partial(
++    X,
++    W,
++    rows,
++    cols,
++    k0,
++    M: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    KT: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++    CACHE: tl.constexpr,
++):
++    """FP32 ``[BM, BN]`` partial over ``KT`` K tiles from ``k0``. Rows past ``M`` read a valid row (``rows % M``) and
++    must not be stored. Launch with ``num_stages=1`` (the pipeline is explicit)."""
++    tl.static_assert(KT >= NB and NB >= 3)
++    a_local = tlx.local_alloc(
++        (BM, BK),
++        tlx.dtype_of(X),
++        NB,
++        layout=tlx.padded_shared_layout_encoding.with_bases(
++            [(512, 16)], [list(b) for b in A_BASES], [BM, BK]
++        ),
++    )
++    b_local = tlx.local_alloc(
++        (BK, BN),
++        tlx.dtype_of(W),
++        NB,
++        layout=tlx.padded_shared_layout_encoding.with_bases(
++            [(512, 16)], [list(b) for b in B_BASES], [BK, BN]
++        ),
++    )
++    rk = tl.arange(0, BK)
++    a_off = (rows % M)[:, None] * K + k0 + rk[None, :]
++    b_off = cols[None, :] * K + k0 + rk[:, None]
++    for stage in tl.range(0, NB, loop_unroll_factor=NB):
++        tlx.buffer_load_to_local(tlx.local_view(a_local, stage), X, a_off + stage * BK)
++        tlx.buffer_load_to_local(
++            tlx.local_view(b_local, stage), W, b_off + stage * BK, cache_modifier=CACHE
++        )
++        tlx.async_load_commit_group()
++    tlx.async_load_wait_group(NB - 2)
++    a = tlx.local_load(tlx.local_view(a_local, 0))
++    b = tlx.local_load(tlx.local_view(b_local, 0))
++    acc = tl.zeros((BM, BN), dtype=tl.float32)
++    for kt in tl.range(0, KT - NB):
++        nxt = (kt + 1) % NB
++        refill = kt % NB
++        refill_k = (kt + NB) * BK
++        acc = tl.dot(a, b, acc)
++        tlx.buffer_load_to_local(tlx.local_view(a_local, refill), X, a_off + refill_k)
++        tlx.buffer_load_to_local(
++            tlx.local_view(b_local, refill), W, b_off + refill_k, cache_modifier=CACHE
++        )
++        tlx.async_load_commit_group()
++        tlx.async_load_wait_group(NB - 2)
++        a = tlx.local_load(tlx.local_view(a_local, nxt))
++        b = tlx.local_load(tlx.local_view(b_local, nxt))
++    acc = tl.dot(a, b, acc)
++    tlx.async_load_wait_group(0)
++    for tail in tl.range(0, NB - 1, loop_unroll_factor=NB - 1):
++        stage = (KT - (NB - 1) + tail) % NB
++        acc = tl.dot(
++            tlx.local_load(tlx.local_view(a_local, stage)),
++            tlx.local_load(tlx.local_view(b_local, stage)),
++            acc,
++        )
++    return acc
+diff --git a/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py b/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py
+new file mode 100644
+index 0000000000..b34e307d97
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py
+@@ -0,0 +1,345 @@
++"""``joint_router_pooler_topk`` at 1-16 rows in one launch (gfx950): the joint ``[pooler; router_hi; router_lo]``
++split-K GEMM fused with ``_joint_epilogue``'s top-8 routing and the pooled expert input's RMSNorm / MXFP4
++quantization, bitwise equal to ``_dense_partial`` (block_n 64, block_k 128, split_k 8) + ``_joint_finish``.
++
++1. Every program computes one split-K partial of a ``BM x 64`` tile with the main loop
++   ``SGLANG_USE_TLX_SPLITK_LOOP`` selects and takes the tile's ticket (``splitk_tile``).
++2. The last of a tile's 8 programs sums the partials per element in ``_joint_epilogue``'s order into an FP32 row
++   buffer: pooler columns ``((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`` (its ``[8, 4096]`` layout holds the
++   splits in one thread), router columns ``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))``.
++3. The last ``ceil(M / 4)`` router tiles each route 4 rows (one per wave) once the router tiles are summed, and the
++   last ``M`` pooler tiles each normalize one row once the pooler tiles are summed.
++
++Only the step-3 programs wait, at most 20, each after finishing its own tile, and every other program completes
++without waiting, so the waits cannot deadlock while the device can hold more than 20 programs
++(``splitk_tile.fused_splitk_supported``). The counters are reset by their last user.
++"""
++
++import torch
++import triton
++import triton.language as tl
++from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
++
++from sglang.kernels.ops.gemm.splitk_tile import (
++    lds_bases,
++    tile_counters,
++    triton_splitk_partial,
++    use_tlx_loop,
++    wait_stores,
++)
++
++try:
++    from sglang.kernels.ops.gemm.tlx_splitk import tlx_splitk_partial
++except Exception:  # noqa: BLE001  (no TLX: only the Triton loop is compiled)
++    tlx_splitk_partial = None
++
++N = 4608
++K = 8192
++D = 64
++SK = 8
++TILES = N // D
++MAX_ROWS = 16
++# (BM, BK, warps, stages): the Triton entry is the reference launch, so its partials have the reference bits; both
++# need 4 warps, which give the row programs _joint_epilogue's layouts and one routed row per wave. ``stages`` is
++# num_stages for the Triton loop and the LDS buffer count for the TLX loop.
++TRITON_LAUNCH = (16, 128, 4, 2)
++TLX_LAUNCH = (16, 64, 4, 3)
++
++
++@triton.jit
++def _pairs01(part, BM: tl.constexpr, D: tl.constexpr):
++    """``((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`` of ``part [8, BM, D]``."""
++    a = tl.sum(tl.reshape(part, (4, 2, BM * D)), axis=1)
++    b = tl.sum(tl.reshape(a, (2, 2, BM * D)), axis=1)
++    return tl.reshape(tl.sum(b, axis=0), (BM, D))
++
++
++@triton.jit
++def _pairs04(part, BM: tl.constexpr, D: tl.constexpr):
++    """``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))`` of ``part [8, BM, D]``."""
++    a = tl.sum(tl.reshape(part, (2, 4 * BM * D)), axis=0)
++    b = tl.sum(tl.reshape(a, (2, 2 * BM * D)), axis=0)
++    return tl.reshape(tl.sum(tl.reshape(b, (2, BM * D)), axis=0), (BM, D))
++
++
++@triton.jit
++def _route_rows(
++    S,
++    BIAS,
++    SCORES,
++    IDS,
++    row0,
++    M: tl.constexpr,
++    BM: tl.constexpr,
++    MULT: tl.constexpr,
++    SCALE: tl.constexpr,
++):
++    """``_joint_epilogue``'s routing of rows ``row0 .. row0 + BM - 1`` from the summed router halves, one row per wave
++    (BM = num_warps). Every step after the logits is exact (elementwise sigmoid and bias, first maximum, a selected score
++    that sums one value and zeros, slots added in order), so the reference's bits do not depend on the layout."""
++    m = row0 + tl.arange(0, BM)
++    n = tl.arange(0, 256)
++    rmask = (m < M)[:, None]
++    base = S + m[:, None] * 4608 + n[None, :]
++    logits = tl.load(base + 4096, rmask, other=0, cache_modifier=".cv") + tl.load(
++        base + 4352, rmask, other=0, cache_modifier=".cv"
++    )
++    scores = tl.sigmoid(logits * MULT)
++    biased = scores + tl.load(BIAS + n)[None, :]
++    slots = tl.arange(0, 8)[None, :]
++    ids = tl.full((BM, 8), 0, tl.int32)
++    selected = tl.full((BM, 8), 0, tl.float32)
++    denominator = tl.full((BM,), 0, tl.float32)
++    for j in tl.static_range(8):
++        # tl.argmax (first maximum) as two single-operand reductions, which lower to DPP; a (value, index) argmax
++        # reduction does not and costs about twice as much. Equal for non-NaN rows (-0.0 == 0.0 in both).
++        best = tl.max(biased, axis=1)
++        idx = tl.min(tl.where(biased == best[:, None], n[None, :], 256), axis=1)
++        hit = n[None, :] == idx[:, None]
++        score = tl.sum(tl.where(hit, scores, 0), axis=1)
++        denominator += score
++        biased = tl.where(hit, -float("inf"), biased)
++        ids = tl.where(slots == j, idx[:, None], ids)
++        selected = tl.where(slots == j, score[:, None], selected)
++    out = m[:, None] * 8 + slots
++    tl.store(IDS + out, ids, rmask)
++    tl.store(SCORES + out, selected * (SCALE / (denominator + 1e-15))[:, None], rmask)
++
++
++@triton.jit
++def _pool_row(
++    S,
++    NORM,
++    Y,
++    Q,
++    QS,
++    row,
++    M: tl.constexpr,
++    SK: tl.constexpr,
++    EPS: tl.constexpr,
++    QUANT: tl.constexpr,
++):
++    """``_joint_epilogue``'s normalization of ``row``. The summed row is loaded as the ``[SK, 4096]`` tile the reference
++    reduces, every split but the first masked to -0.0 (an exact additive identity, -0.0 included), so the compiler gives
++    the row the reference's layout and the norm's sum of squares the reference's order."""
++    s = tl.arange(0, SK)
++    dn = tl.arange(0, 4096)
++    partial = tl.load(
++        S + s[:, None] * M * 4608 + row * 4608 + dn[None, :],
++        mask=s[:, None] == 0,
++        other=-0.0,
++        cache_modifier=".cv",
++    )
++    value = tl.sum(partial, axis=0).to(tl.bfloat16).to(tl.float32)
++    rstd = tl.rsqrt(tl.sum(value * value, axis=0) / 4096 + EPS)
++    result = value * rstd * tl.load(NORM + dn).to(tl.float32)
++    tl.store(Y + row * 4096 + dn, result)
++    if QUANT:
++        q, qs = _mxfp4_quant_op(
++            result.to(tl.bfloat16).to(tl.float32)[None, :], 4096, 1, 32
++        )
++        tl.store(Q + row * 2048 + tl.arange(0, 2048), tl.reshape(q, (2048,)))
++        tl.store(QS + row * 128 + tl.arange(0, 128), tl.reshape(qs, (128,)))
++
++
++@triton.jit
++def _joint_fused_kernel(
++    X,
++    W,
++    P,
++    S,
++    CNT,
++    BIAS,
++    NORM,
++    SCORES,
++    IDS,
++    Y,
++    Q,
++    QS,
++    M: tl.constexpr,
++    BM: tl.constexpr,
++    BK: tl.constexpr,
++    SK: tl.constexpr,
++    MULT: tl.constexpr,
++    SCALE: tl.constexpr,
++    EPS: tl.constexpr,
++    QUANT: tl.constexpr,
++    TLX: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++):
++    N: tl.constexpr = 4608
++    K: tl.constexpr = 8192
++    D: tl.constexpr = 64
++    TILES: tl.constexpr = N // D
++    POOL_TILES: tl.constexpr = 4096 // D
++    ROUTE_ROWS: tl.constexpr = 4
++    ROUTERS: tl.constexpr = (M + ROUTE_ROWS - 1) // ROUTE_ROWS
++    # CNT: [0, TILES) tile tickets, then routed tiles, pooled tiles, pooled rows done, routers done.
++    ROUTED: tl.constexpr = TILES
++    POOLED: tl.constexpr = TILES + 1
++    POOL_DONE: tl.constexpr = TILES + 2
++    ROUTE_DONE: tl.constexpr = TILES + 3
++    pn, pk = tl.program_id(0), tl.program_id(1)
++    m = tl.arange(0, BM)
++    n = pn * D + tl.arange(0, D)
++    if TLX:
++        acc = tlx_splitk_partial(
++            X,
++            W,
++            m,
++            n,
++            pk * (K // SK),
++            M,
++            K,
++            BM,
++            D,
++            BK,
++            K // SK // BK,
++            NB,
++            A_BASES,
++            B_BASES,
++            ".cg",
++        )
++    else:
++        acc = triton_splitk_partial(
++            X, W, m, n, pk * (K // SK), M, K, BM, D, BK, K // SK // BK, ".cg"
++        )
++    rmask = m < M
++    tl.store(
++        P + pk * M * N + m[:, None] * N + n[None, :],
++        acc,
++        rmask[:, None],
++        cache_modifier=".wt",
++    )
++    wait_stores(pk)
++    tl.debug_barrier()
++    ticket = tl.atomic_add(CNT + pn, 1, sem="relaxed", scope="gpu")
++    if ticket == SK - 1:
++        sk = tl.arange(0, SK)
++        part = tl.load(
++            P + sk[:, None, None] * M * N + m[None, :, None] * N + n[None, None, :],
++            rmask[None, :, None],
++            other=0,
++            cache_modifier=".cv",
++        )
++        if pn < POOL_TILES:
++            total = _pairs01(part, BM, D)
++        else:
++            total = _pairs04(part, BM, D)
++        tl.store(
++            S + m[:, None] * N + n[None, :], total, rmask[:, None], cache_modifier=".wt"
++        )
++        tl.store(CNT + pn, 0)
++        wait_stores(pk)
++        tl.debug_barrier()
++        if pn >= POOL_TILES:
++            routed = tl.atomic_add(CNT + ROUTED, 1, sem="relaxed", scope="gpu")
++            if routed >= TILES - POOL_TILES - ROUTERS:
++                while (
++                    tl.load(CNT + ROUTED, cache_modifier=".cv", volatile=True)
++                    < TILES - POOL_TILES
++                ):
++                    pass
++                _route_rows(
++                    S,
++                    BIAS,
++                    SCORES,
++                    IDS,
++                    (routed - (TILES - POOL_TILES - ROUTERS)) * ROUTE_ROWS,
++                    M,
++                    ROUTE_ROWS,
++                    MULT,
++                    SCALE,
++                )
++                if (
++                    tl.atomic_add(CNT + ROUTE_DONE, 1, sem="relaxed", scope="gpu")
++                    == ROUTERS - 1
++                ):
++                    tl.store(CNT + ROUTED, 0)
++                    tl.store(CNT + ROUTE_DONE, 0)
++        else:
++            pooled = tl.atomic_add(CNT + POOLED, 1, sem="relaxed", scope="gpu")
++            if pooled >= POOL_TILES - M:
++                while (
++                    tl.load(CNT + POOLED, cache_modifier=".cv", volatile=True)
++                    < POOL_TILES
++                ):
++                    pass
++                _pool_row(
++                    S, NORM, Y, Q, QS, pooled - (POOL_TILES - M), M, SK, EPS, QUANT
++                )
++                if (
++                    tl.atomic_add(CNT + POOL_DONE, 1, sem="relaxed", scope="gpu")
++                    == M - 1
++                ):
++                    tl.store(CNT + POOLED, 0)
++                    tl.store(CNT + POOL_DONE, 0)
++
++
++def joint_router_pooler_topk_fused(
++    x,
++    packed,
++    bias,
++    norm,
++    multiplier,
++    scale,
++    eps,
++    quant_out=None,
++    *,
++    use_tlx=None,
++    workspace=None,
++):
++    """``router_pooler_topk.joint_router_pooler_topk`` (same arguments and results) for 1-16 rows in one launch.
++    ``use_tlx`` (default ``use_tlx_loop()``) picks the main loop; ``workspace`` (FP32 partials ``[8, M, 4608]``, sums
++    ``[M, 4608]``) is a test hook."""
++    m, k = x.shape
++    assert 0 < m <= MAX_ROWS and k == K and packed.shape == (N, K)
++    assert (
++        x.dtype == packed.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and packed.is_contiguous()
++    )
++    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
++    bm, bk, warps, stages = TLX_LAUNCH if use_tlx else TRITON_LAUNCH
++    dev = x.device
++    partials, sums = workspace or (
++        torch.empty((SK, m, N), device=dev, dtype=torch.float32),
++        torch.empty((m, N), device=dev, dtype=torch.float32),
++    )
++    scores = torch.empty((m, 8), device=dev, dtype=torch.float32)
++    ids = torch.empty((m, 8), device=dev, dtype=torch.int32)
++    expert_input = torch.empty((m, 4096), device=dev, dtype=torch.bfloat16)
++    q, qs = quant_out or (expert_input, expert_input)
++    a_bases, b_bases = lds_bases(bm, D, bk) if use_tlx else ((), ())
++    _joint_fused_kernel[(TILES, SK)](
++        x,
++        packed,
++        partials,
++        sums,
++        tile_counters(dev, TILES + 4),
++        bias,
++        norm,
++        scores,
++        ids,
++        expert_input,
++        q,
++        qs,
++        m,
++        bm,
++        bk,
++        SK,
++        multiplier,
++        scale,
++        eps,
++        quant_out is not None,
++        use_tlx,
++        stages,
++        a_bases,
++        b_bases,
++        num_warps=warps,
++        num_stages=1 if use_tlx else stages,
++        matrix_instr_nonkdim=16,
++    )
++    return scores, ids, expert_input
+diff --git a/python/sglang/kernels/ops/moe/router_pooler_topk.py b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+index 6a4778ecfd..d542d949c4 100644
+--- a/python/sglang/kernels/ops/moe/router_pooler_topk.py
++++ b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+@@ -383,6 +383,16 @@ def joint_router_pooler_topk(
+         partial = gemm_a16w16(x, packed, dtype=torch.float32, skip_reduce=True)
+         sk = partial.shape[0] if partial.ndim == 3 else 1
+     else:
++        from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
++
++        if fused_splitk_enabled(x):
++            from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
++                joint_router_pooler_topk_fused,
++            )
++
++            return joint_router_pooler_topk_fused(
++                x, packed, bias, norm, multiplier, scale, eps, quant_out
++            )
+         sk = 8
+         partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
+         bf16_splitk_gemm_partials(
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index e6b833d40a..21c30d006d 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1081,6 +1081,10 @@ class Envs:
+     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
+     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
+     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
++    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
++    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
++    # Falls back to Triton without TLX (uTLX or fbtriton).
++    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+     # Set by someone bisecting a numerical or performance regression to an
+     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
+     # without rebuilding. The tile is on by default because hipBLASLt ships no
+@@ -2436,6 +2440,10 @@ class Envs:
+     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
+     # one kernel merges them into the global top-k with the unary-logit transform.
+     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
++    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
++    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
++    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
++    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
+     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
+     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
+     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
+diff --git a/test/manual/kernels/bench_muse_spark_fused_splitk.py b/test/manual/kernels/bench_muse_spark_fused_splitk.py
+new file mode 100644
+index 0000000000..612fbfdc97
+--- /dev/null
++++ b/test/manual/kernels/bench_muse_spark_fused_splitk.py
+@@ -0,0 +1,164 @@
++"""A/B of the Muse Spark fused split-K projections on gfx950: the two-launch path vs the fused kernel with the Triton
++main loop vs the fused kernel with the TLX main loop (SGLANG_USE_TLX_SPLITK_LOOP), at decode / verify widths.
++
++Each call is timed in a HIP graph of 20 x 8 calls that rotate over 8 weight copies, so the weight stream (37.7 MB
++QKV, 75.5 MB router / pooler) comes from HBM rather than the 256 MB MALL, as in a full model.
++
++    python test/manual/kernels/bench_muse_spark_fused_splitk.py [--rows 1,4,8,16,24,32]
++"""
++
++import argparse
++
++import torch
++
++from sglang.kernels.ops.attention.qk_norm_rope_cache import qkv_proj_qk_norm_rope_cache
++from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
++    qkv_proj_qk_norm_rope_cache_fused,
++)
++from sglang.kernels.ops.gemm.splitk_tile import tlx_available
++from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
++    joint_router_pooler_topk_fused,
++)
++from sglang.kernels.ops.moe.router_pooler_topk import joint_router_pooler_topk
++from sglang.srt.environ import envs
++
++_K = 8192
++_COPIES = 8
++
++
++def _graph_us(fns, iters=20):
++    """Best of 5 replays: mean us per call of a graph of ``iters`` rounds over ``fns``."""
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        for fn in fns:
++            fn()
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        for _ in range(iters):
++            for fn in fns:
++                fn()
++    graph.replay()
++    torch.cuda.synchronize()
++    best = float("inf")
++    for _ in range(5):
++        start, end = (
++            torch.cuda.Event(enable_timing=True),
++            torch.cuda.Event(enable_timing=True),
++        )
++        start.record()
++        graph.replay()
++        end.record()
++        torch.cuda.synchronize()
++        best = min(best, start.elapsed_time(end) * 1e3 / (iters * len(fns)))
++    return best
++
++
++def _qkv_calls(m, hq=16, hk=2):
++    n = (2 * hq + 2 * hk) * 64
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16)
++    weights = [
++        (torch.randn(n, _K, device="cuda") * 0.02).to(torch.bfloat16)
++        for _ in range(_COPIES)
++    ]
++    positions = torch.randint(0, 4096, (m,), device="cuda")
++    cos_sin = torch.randn(8192, 64, device="cuda")
++    cache_k = torch.zeros(4096, hk, 64, device="cuda", dtype=torch.float8_e4m3fn)
++    cache_v = torch.zeros_like(cache_k)
++    locations = torch.randperm(4096, device="cuda")[:m]
++    k_scale, v_scale = (
++        torch.tensor([0.5], device="cuda"),
++        torch.tensor([0.25], device="cuda"),
++    )
++
++    def calls(fn, **kwargs):
++        return [
++            lambda w=w: fn(
++                x,
++                w,
++                positions,
++                cos_sin,
++                cache_k,
++                cache_v,
++                locations,
++                None,
++                1e-6,
++                0.125,
++                k_scale,
++                v_scale,
++                num_heads=hq,
++                num_kv_heads=hk,
++                **kwargs,
++            )
++            for w in weights
++        ]
++
++    return {
++        "two-launch": calls(qkv_proj_qk_norm_rope_cache),
++        "fused triton": calls(qkv_proj_qk_norm_rope_cache_fused, use_tlx=False),
++        "fused tlx": calls(qkv_proj_qk_norm_rope_cache_fused, use_tlx=True),
++    }
++
++
++def _joint_calls(m):
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16)
++    weights = [
++        (torch.randn(4608, _K, device="cuda") * 0.02).to(torch.bfloat16)
++        for _ in range(_COPIES)
++    ]
++    bias = torch.randn(256, device="cuda")
++    norm = torch.randn(4096, device="cuda").to(torch.bfloat16)
++
++    def calls(fn, **kwargs):
++        return [
++            lambda w=w: fn(x, w, bias, norm, 1.0, 2.5, 1e-6, **kwargs) for w in weights
++        ]
++
++    return {
++        "two-launch": calls(joint_router_pooler_topk),
++        "fused triton": calls(joint_router_pooler_topk_fused, use_tlx=False),
++        "fused tlx": calls(joint_router_pooler_topk_fused, use_tlx=True),
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--rows", default="1,4,8,16,24,32")
++    args = parser.parse_args()
++    variants = ["two-launch", "fused triton"] + (
++        ["fused tlx"] if tlx_available() else []
++    )
++    print(
++        f"{'site':6} {'rows':>4} "
++        + " ".join(f"{v:>13}" for v in variants)
++        + f" {'tlx/triton':>10}"
++    )
++    for m in map(int, args.rows.split(",")):
++        for site, make in (("qkv", _qkv_calls), ("joint", _joint_calls)):
++            if site == "joint" and m not in (
++                8,
++                16,
++            ):  # the rows the joint split-K branch serves
++                continue
++            calls = make(m)
++            times = {}
++            for variant in variants:
++                with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(
++                    variant != "two-launch"
++                ):
++                    times[variant] = _graph_us(calls[variant])
++            ratio = (
++                times["fused tlx"] / times["fused triton"]
++                if "fused tlx" in times
++                else float("nan")
++            )
++            print(
++                f"{site:6} {m:4d} "
++                + " ".join(f"{times[v]:11.2f}us" for v in variants)
++                + f" {ratio:10.3f}"
++            )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py b/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py
+new file mode 100644
+index 0000000000..db12c41ed1
+--- /dev/null
++++ b/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py
+@@ -0,0 +1,168 @@
++"""Muse Spark fused split-K projections (gfx950): bitwise equal to the two-launch paths with either main loop.
++
++The fused kernels reproduce the reference epilogues' FP32 summation orders, which depend on the reference kernels'
++one-wave layouts on gfx950; a rewrite of either side that changes an order, or a broken handoff between the programs
++of a tile, shows up here as a bit mismatch. Partials are pre-filled with NaN, so a program that reads a partial
++before it is visible poisons the output.
++"""
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.qk_norm_rope_cache import qkv_proj_qk_norm_rope_cache  # noqa: E402
++from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
++    qkv_proj_qk_norm_rope_cache_fused,
++)  # noqa: E402
++from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials  # noqa: E402
++from sglang.kernels.ops.gemm.splitk_tile import tlx_available  # noqa: E402
++from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
++    joint_router_pooler_topk_fused,
++)  # noqa: E402
++from sglang.kernels.ops.moe.router_pooler_topk import _joint_finish  # noqa: E402
++from sglang.srt.environ import envs  # noqa: E402
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++if (
++    not torch.cuda.is_available()
++    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
++):
++    pytest.skip("gfx950 only", allow_module_level=True)
++
++
++_K = 8192
++_SLOTS = 2048
++_LOOPS = [
++    False,
++    pytest.param(True, marks=pytest.mark.skipif(not tlx_available(), reason="no TLX")),
++]
++
++
++def _bits(t):
++    return (
++        t.view(torch.int16)
++        if t.dtype == torch.bfloat16
++        else t.view(torch.uint8)
++        if t.element_size() == 1
++        else t
++    )
++
++
++def _qkv_case(m, hq, hk, with_map):
++    g = torch.Generator(device="cuda").manual_seed(m * 100 + hq + with_map)
++    n = (2 * hq + 2 * hk) * 64
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
++    weight = (torch.randn(n, _K, device="cuda", generator=g) * 0.02).to(torch.bfloat16)
++    positions = torch.randint(0, 4096, (m,), device="cuda", generator=g)
++    cos_sin = torch.randn(8192, 64, device="cuda", generator=g)
++    locations = torch.randperm(_SLOTS, device="cuda", generator=g)[:m]
++    locations[::3] = -1  # padded rows skip the cache
++    mapping = None
++    if with_map:
++        mapping = torch.randperm(_SLOTS, device="cuda", generator=g)
++        mapping[::5] = -1
++    scales = torch.tensor([0.5], device="cuda"), torch.tensor([0.25], device="cuda")
++    return x, weight, positions, cos_sin, locations, mapping, scales
++
++
++def _run_qkv(fn, case, hq, hk, **kwargs):
++    x, weight, positions, cos_sin, locations, mapping, (k_scale, v_scale) = case
++    cache_k = torch.zeros(_SLOTS, hk, 64, device="cuda", dtype=torch.float8_e4m3fn)
++    cache_v = torch.zeros_like(cache_k)
++    outs = fn(
++        x,
++        weight,
++        positions,
++        cos_sin,
++        cache_k,
++        cache_v,
++        locations,
++        mapping,
++        1e-6,
++        0.125,
++        k_scale,
++        v_scale,
++        num_heads=hq,
++        num_kv_heads=hk,
++        **kwargs,
++    )
++    return (*outs, cache_k, cache_v)
++
++
++@pytest.mark.parametrize("use_tlx", _LOOPS)
++@pytest.mark.parametrize("hq,hk", [(16, 2), (32, 4)])
++@pytest.mark.parametrize("m", [1, 3, 8, 9, 16, 17, 24, 32])
++@pytest.mark.parametrize("with_map", [False, True])
++def test_qkv_fused_bitwise(use_tlx, hq, hk, m, with_map):
++    case = _qkv_case(m, hq, hk, with_map)
++    with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(False):
++        ref = _run_qkv(qkv_proj_qk_norm_rope_cache, case, hq, hk)
++    n = (2 * hq + 2 * hk) * 64
++    for _ in range(2):  # the second call reuses the tile counters the first left zeroed
++        partials = torch.full((8, m, n), float("nan"), device="cuda")
++        got = _run_qkv(
++            qkv_proj_qk_norm_rope_cache_fused,
++            case,
++            hq,
++            hk,
++            use_tlx=use_tlx,
++            partials=partials,
++        )
++        for name, r, o in zip(("q", "k", "v", "gate", "k_cache", "v_cache"), ref, got):
++            assert torch.equal(_bits(r), _bits(o)), name
++
++
++def _joint_reference(x, packed, bias, norm, quant_out):
++    partial = torch.empty((8, x.shape[0], 4608), device="cuda", dtype=torch.float32)
++    bf16_splitk_gemm_partials(x, packed, partial, block_n=64, block_k=128, split_k=8)
++    return _joint_finish(partial, 8, x.shape[0], bias, norm, 1.7, 2.5, 1e-6, quant_out)
++
++
++@pytest.mark.parametrize("use_tlx", _LOOPS)
++@pytest.mark.parametrize("m", [1, 5, 8, 13, 16])
++@pytest.mark.parametrize("quant", [False, True])
++def test_joint_fused_bitwise(use_tlx, m, quant):
++    g = torch.Generator(device="cuda").manual_seed(m)
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
++    packed = (torch.randn(4608, _K, device="cuda", generator=g) * 0.02).to(
++        torch.bfloat16
++    )
++    bias = torch.randn(256, device="cuda", generator=g) * 0.1
++    norm = torch.randn(4096, device="cuda", generator=g).to(torch.bfloat16)
++
++    def quant_out():
++        if not quant:
++            return None
++        return (
++            torch.zeros(m, 2048, device="cuda", dtype=torch.uint8),
++            torch.zeros(m, 128, device="cuda", dtype=torch.uint8),
++        )
++
++    ref_q = quant_out()
++    ref = (*_joint_reference(x, packed, bias, norm, ref_q), *(ref_q or ()))
++    for _ in range(2):
++        q = quant_out()
++        workspace = (
++            torch.full((8, m, 4608), float("nan"), device="cuda"),
++            torch.full((m, 4608), float("nan"), device="cuda"),
++        )
++        got = (
++            *joint_router_pooler_topk_fused(
++                x,
++                packed,
++                bias,
++                norm,
++                1.7,
++                2.5,
++                1e-6,
++                q,
++                use_tlx=use_tlx,
++                workspace=workspace,
++            ),
++            *(q or ()),
++        )
++        for name, r, o in zip(
++            ("scores", "ids", "expert_input", "mxfp4", "mxfp4_scales"), ref, got
++        ):
++            assert torch.equal(_bits(r), _bits(o)), name
+-- 
+2.53.1-Meta
+
