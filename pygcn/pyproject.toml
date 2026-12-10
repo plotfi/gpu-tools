@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pygcn"
+version = "0.1.0"
+description = "Write AMD GPU (GCN / CDNA) assembly kernels in Python: explicit registers, one call = one instruction"
+requires-python = ">=3.10"
+license = "MIT"
+readme = "README.md"
+keywords = ["amdgpu", "gcn", "cdna", "rocm", "hip", "assembly", "mfma", "wmma"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+    "Operating System :: POSIX :: Linux",
+]
+# The DSL, emitter, passes and transpiler are pure Python. Assembling needs
+# LLVM's llvm-mc + ld.lld (ROCm ships them); launching needs libamdhip64.
+dependencies = []
+
+[project.optional-dependencies]
+run = ["numpy"]
+dev = ["pytest>=7", "numpy"]
+
+[project.scripts]
+pygcn-transpile = "pygcn.transpile:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pygcn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
