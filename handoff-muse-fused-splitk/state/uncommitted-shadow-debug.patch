@@ -1,0 +1,47 @@
+diff --git a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index 03be0cf03d..e81e85e195 100644
+--- a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -271,6 +271,20 @@ def qkv_proj_qk_norm_rope_cache(
+             qkv_proj_qk_norm_rope_cache_fused,
+         )
+ 
++        from sglang.kernels.ops.gemm import _splitk_shadow_debug as _dbg
++
++        if _dbg.ENABLED:
++            import functools
++
++            from sglang.srt.environ import envs as _envs
++
++            def _ref(*a, **k):
++                with _envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(False):
++                    return qkv_proj_qk_norm_rope_cache(*a, **k)
++
++            return _dbg.check_qkv(qkv_proj_qk_norm_rope_cache_fused, _ref,
++                                  (x, weight, positions, cos_sin, cache_k, cache_v, locations, mapping, eps, q_scale,
++                                   k_scale, v_scale), dict(num_heads=num_heads, num_kv_heads=num_kv_heads))
+         return qkv_proj_qk_norm_rope_cache_fused(
+             x,
+             weight,
+diff --git a/python/sglang/kernels/ops/moe/router_pooler_topk.py b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+index d542d949c4..4286a872b5 100644
+--- a/python/sglang/kernels/ops/moe/router_pooler_topk.py
++++ b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+@@ -390,6 +390,17 @@ def joint_router_pooler_topk(
+                 joint_router_pooler_topk_fused,
+             )
+ 
++            from sglang.kernels.ops.gemm import _splitk_shadow_debug as _dbg
++
++            if _dbg.ENABLED:
++                from sglang.srt.environ import envs as _envs
++
++                def _ref(*a):
++                    with _envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(False):
++                        return joint_router_pooler_topk(*a)
++
++                return _dbg.check_joint(joint_router_pooler_topk_fused, _ref, x, packed, bias, norm, multiplier, scale,
++                                        eps, quant_out)
+             return joint_router_pooler_topk_fused(
+                 x, packed, bias, norm, multiplier, scale, eps, quant_out
+             )

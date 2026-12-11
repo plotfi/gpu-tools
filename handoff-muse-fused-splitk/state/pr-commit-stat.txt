@@ -1,0 +1,26 @@
+commit fbe820a797ef76d21cbc2768a7c7f4a2b7c0c410
+Author: Puyan Lotfi <puyan@puyan.org>
+Date:   Fri Dec 4 18:16:44 2026 -0800
+
+    [Perf] [AMD] muse-spark: Fuse the split-K QKV and router/pooler GEMMs with their epilogues
+    
+    On gfx950 the attention QKV + gate projection (1-32 rows) and the joint router/pooler front (8 and 16 rows) each ran
+    as two launches: _dense_partial wrote FP32 split-K partials, then _qkv_epilogue / _joint_epilogue summed them. Each is
+    now one launch in which the program that finishes a tile sums the partials and runs the epilogue, bitwise equal to
+    the two-launch path (the reference epilogues' FP32 summation orders are reproduced explicitly).
+    
+    The GEMM main loop is selectable for A/B: SGLANG_USE_TLX_SPLITK_LOOP picks the TLX direct-to-LDS loop (default) or
+    the Triton tl.dot loop; both give the same bits. SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK=0 restores the two-launch
+    path. Review order: gemm/splitk_tile.py and gemm/tlx_splitk.py (shared main loops and the cross-program handoff),
+    then the two fused ops, then the call-site hooks and the test.
+
+ .../kernels/ops/attention/qk_norm_rope_cache.py    |  23 ++
+ .../attention/qkv_proj_qk_norm_rope_cache_fused.py | 320 +++++++++++++++++++
+ python/sglang/kernels/ops/gemm/splitk_tile.py      | 122 ++++++++
+ python/sglang/kernels/ops/gemm/tlx_splitk.py       | 106 +++++++
+ .../ops/moe/joint_router_pooler_topk_fused.py      | 345 +++++++++++++++++++++
+ .../sglang/kernels/ops/moe/router_pooler_topk.py   |  10 +
+ python/sglang/srt/environ.py                       |   8 +
+ .../kernels/bench_muse_spark_fused_splitk.py       | 164 ++++++++++
+ .../ops/gemm/test_muse_spark_fused_splitk.py       | 168 ++++++++++
+ 9 files changed, 1266 insertions(+)
